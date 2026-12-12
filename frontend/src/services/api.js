@@ -93,6 +93,22 @@ export async function createDeviceParameter(deviceId, payload, accessToken, fetc
   return response.json();
 }
 
+export async function createInspectionBatch(deviceId, payloads, accessToken, fetchImpl = globalThis.fetch, apiBaseUrl = baseUrl) {
+  if (!payloads.length) throw new Error("请至少填写一项巡检数值");
+  if (!apiBaseUrl || !accessToken) throw new Error("缺少业务服务地址或登录信息");
+  const response = await fetchImpl(`${apiBaseUrl}/api/v1/devices/${encodeURIComponent(deviceId)}/parameters/batch`, {
+    method: "POST",
+    headers: { ...buildRequestHeaders({ accessToken, dataMode: "api" }), "Content-Type": "application/json" },
+    body: JSON.stringify({ recordedAt: payloads[0].recordedAt, sourceRef: payloads[0].sourceRef,
+      items: payloads.map(({ name, value, unit }) => ({ name, value, unit })) }),
+  });
+  if (!response.ok) {
+    const messages = { 409: "该采样时间已有记录，请先刷新核对；表单已保留。", 422: "指标、单位或时间不符合要求，整批未保存；请检查后重试。", 404: "当前服务尚未提供批量接口或设备不可访问，请联系管理员。" };
+    throw new Error(messages[response.status] || `未确认保存成功（${response.status}），请刷新核对后再重试。`);
+  }
+  return response.json();
+}
+
 function formatTimestamp(value) {
   if (!value) return "暂无更新";
   const date = new Date(value);

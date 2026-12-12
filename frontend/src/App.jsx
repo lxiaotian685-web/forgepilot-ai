@@ -43,7 +43,7 @@ import {
   YAxis,
 } from "recharts";
 import * as demoData from "./data";
-import { createDeviceParameter, importDevices, loadDeviceParameterHistory, loadWorkspaceData } from "./services/api";
+import { createInspectionBatch, importDevices, loadDeviceParameterHistory, loadWorkspaceData } from "./services/api";
 import { buildDeviceProfile, formatRecordedAt } from "./services/deviceProfile.js";
 import { buildInspectionPayloads, defaultInspectionRows, inspectionMetrics, localDateTimeValue } from "./services/inspectionForm.js";
 import { authService, canAccessPage, getAllowedPageIds, roleLabels, selectStoredSession } from "./services/auth";
@@ -314,11 +314,12 @@ function DevicePage({ navigate, devices, profiles, allowLocalImport, canImport, 
     catch (error) { return notify(error.message); }
     setInspectionBusy(true);
     try {
-      await Promise.all(payloads.map((payload) => createDeviceParameter(selected.id, payload, accessToken)));
+      await createInspectionBatch(selected.id, payloads, accessToken);
       setInspection((current) => ({ ...current, rows: defaultInspectionRows(), recordedAt: localDateTimeValue() }));
       setInspectionOpen(false);
       setProfileVersion((value) => value + 1);
-      await onImported?.();
+      try { await onImported?.(); }
+      catch { notify("巡检已保存，但总览刷新失败，请手动刷新核对。"); return; }
       notify(`${selected.id} 已保存 ${payloads.length} 项巡检数据，趋势图已刷新`);
     } catch (error) { notify(error.message); }
     finally { setInspectionBusy(false); }

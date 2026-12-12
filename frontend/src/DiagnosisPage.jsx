@@ -7,6 +7,9 @@ import { dispatchDiagnosisVerification, loadDiagnosisAudit, saveDiagnosis } from
 import { loadDeviceParameters } from "./services/api.js";
 import { buildMeasurementQuestion } from "./services/measurementPrompt.js";
 import BelowSelect from "./BelowSelect.jsx";
+import { printDiagnosisReport } from "./services/diagnosisReport.js";
+import { getKnowledgeDocument } from "./services/knowledgeApi.js";
+import ImageReportInput from "./ImageReportInput.jsx";
 import "./diagnosis.css";
 
 const types = { fact: "文档陈述", inference: "模型推断", pending: "待验证" };
@@ -18,6 +21,11 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [activeSource, setActiveSource] = useState(null);
+  const [sourceDetail, setSourceDetail] = useState(null);
+  const [sourceError, setSourceError] = useState("");
+  const [rounds, setRounds] = useState([]);
+  const [followup, setFollowup] = useState("");
+  const [resultContext, setResultContext] = useState({});
   const [diagnosisContext, setDiagnosisContext] = useState({ sampledAt: "", measurementPoint: "", operatingMode: "" });
   const [riskLevel, setRiskLevel] = useState("");
   const [assignedOwner, setAssignedOwner] = useState(demoOwners[0] || "");
@@ -29,6 +37,17 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
   const [agentTrace, setAgentTrace] = useState(null);
   const request = useRef(null);
   useEffect(() => () => request.current?.abort(), []);
+  useEffect(() => {
+    setSourceDetail(null); setSourceError("");
+    if (!activeSource || session?.isPreview || !result) return;
+    const selected = result.sources.find(s => s.key === activeSource);
+    if (!selected) return;
+    let active = true;
+    getKnowledgeDocument(session, selected.document_id).then(detail => {
+      if (active) setSourceDetail(detail);
+    }).catch(failure => { if (active) setSourceError(`无法读取授权原文：${failure.message}`); });
+    return () => { active = false; };
+  }, [activeSource, result, session]);
   useEffect(() => {
     if (initialDeviceId) setDeviceId(initialDeviceId);
     if (initialQuestion) setQuestion(initialQuestion);
@@ -58,7 +77,7 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
         setWorkflowMessage(`演示 AI 初步分析 ${saved.id} 已保留在本次会话，未写入服务器。`);
         return;
       }
-      const saved = await saveDiagnosis({ deviceId, question, result, riskLevel, diagnosisContext, session });
+      const saved = await saveDiagnosis({ deviceId, question, result, riskLevel, diagnosisContext: resultContext, session });
       setSavedDiagnosis(saved);
       setWorkflowMessage(`AI 初步分析 ${saved.id} 已保存，可派发现场核验工单。`);
     } catch (failure) {
@@ -116,6 +135,8 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
       const response = await requestDiagnosis({ deviceId, question: nextQuestion, context, signal: controller.signal, session });
       if (!controller.signal.aborted) {
         setResult(response);
+        setResultContext({ ...context });
+        setRounds(current => [...current, { deviceId, question: nextQuestion, result: response, context: { ...context }, at: new Date().toLocaleString() }].slice(-10));
         setActiveSource(response.sources[0]?.key || null);
       }
     } catch (failure) {
@@ -174,6 +195,7 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
         setAgentTrace(response);
         if (response.diagnosis) {
           setResult(response.diagnosis);
+          setResultContext({ ...diagnosisContext });
           setActiveSource(response.diagnosis.sources[0]?.key || null);
         } else setError("设备校验失败，Agent 已停止后续工具调用。");
       }
@@ -205,9 +227,10 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
     <div className="grounded-layout">
       <aside className="panel grounded-input">
         <h2>现场信息</h2>
+        <ImageReportInput disabled={busy} onConfirm={text => { setQuestion(current => `${current}\n${text}`.slice(0, 2000)); clearResult(); }} />
         <form onSubmit={diagnose}>
           <label htmlFor="diagnosis-device">目标设备</label>
-          <select id="diagnosis-device" value={deviceId} disabled={busy} onChange={(event) => { setDeviceId(event.target.value); clearResult(); }}>
+          <select id="diagnosis-device" value={deviceId} disabled={busy} onChange={(event) => { setDeviceId(event.target.value); setRounds([]); setFollowup(""); clearResult(); }}>
             {session?.isPreview && !devices.some((item) => item.id === "AC-07") && <option value="AC-07">AC-07 · 演示设备</option>}
             {devices.map((item) => <option key={item.id} value={item.id}>{item.id} · {item.name}</option>)}
           </select>
@@ -240,6 +263,11 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
         {busy && <p role="status" className="grounded-empty">正在请求服务端。尚未确认检索或模型步骤完成。</p>}
         {!result && !busy && <div className="grounded-empty"><h3>从一个明确的现场问题开始</h3><p>结果会区分文档陈述、模型推断与待验证项。没有证据时会明确显示，不预填诊断结论。</p></div>}
         {result && <>
+          <section className="round-review"><h3>本次会话分析记录</h3><p>保留最近十轮，刷新后清除；已保存的服务器记录以诊断与工单为准。</p>
+            {rounds.filter(r => r.deviceId === deviceId).map((round, index) => <details key={index}><summary>第 {index + 1} 轮 · {round.at} · {diagnosisStatuses[round.result.status]}</summary><p>{round.question}</p><p>{round.result.answer}</p></details>)}
+            {rounds.length > 1 && <details><summary>查看上一轮与本轮分析</summary><h4>上一轮</h4><p>{rounds.at(-2).result.answer}</p><h4>本轮</h4><p>{result.answer}</p><small>文本变化不代表诊断已获人工确认。</small></details>}
+            <Button onClick={() => { try { printDiagnosisReport({ deviceId, question, result, context: resultContext, riskLevel, orderId: confirmedOrder?.id }); } catch (failure) { setError(failure.message); } }}>打印报告或另存 PDF</Button>
+          </section>
           <section className="diagnosis-summary" aria-label="诊断结果摘要">
             <div><span>文档陈述</span><strong>{resultSummary.fact}</strong></div>
             <div><span>{result.transport === "local-demo" ? "规则提示" : "模型推断"}</span><strong>{resultSummary.inference}</strong></div>
@@ -271,6 +299,7 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
             : <p>服务端未提供待验证项，不能据此认为已经验证充分。请补充现场记录并由维护人员复核。</p>}
             <small>这些是将随工单下发的现场任务，不是已完成项。工单验收完成后，诊断才进入人工已确认状态。</small>
           </section>
+          <section className="followup-form"><h3>补充现场信息后重新分析</h3><p>请对照上方待核验项，填写实际观察或测量结果，注明时间、测点和单位。</p><textarea aria-label="补充核验记录" rows={4} maxLength={1000} value={followup} disabled={busy} onChange={event => setFollowup(event.target.value)} /><Button disabled={busy || !followup.trim()} onClick={() => { const next = `${question.slice(0, 900)}\n\n人工补充核验记录：\n${followup}`; setQuestion(next); setFollowup(""); runDiagnosis(next); }}>带入补充记录并重新分析</Button><small>将通过现有诊断接口生成新结果，不自动改写旧工单。</small></section>
           <section className="grounded-confirm" aria-label="诊断确认与建单">
             <label>人工风险分级</label>
             <fieldset disabled={workflowBusy || Boolean(savedDiagnosis)} style={{ display: "flex", gap: 24, padding: 16, border: "1px solid #d6e1e9", borderRadius: 6 }}><legend>人工风险等级</legend>{[["low", "低风险"], ["medium", "中风险"], ["high", "高风险"]].map(([value, label]) => <label key={value} style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer" }}><input type="radio" name="diagnosis-risk" value={value} checked={riskLevel === value} onChange={() => setRiskLevel(value)} />{label}</label>)}</fieldset>
@@ -293,6 +322,8 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
         {session?.isPreview && displaySources.length > 0 && <p className="demo-source-intro">虚构演示资料预览，可切换卡片阅读；不代表已接入企业 RAG 知识库。</p>}
         <div className="source-picker">{displaySources.map((item, index) => <button key={item.key} type="button" aria-pressed={item.key === source?.key} onClick={() => setActiveSource(item.key)}><span>证据 {index + 1}</span><strong>{item.title}</strong><small>{item.page === null ? "页码未知" : `第 ${item.page} 页`} · 分块 {item.chunk_index}</small></button>)}</div>
         {source && <section className="source-reading" aria-live="polite"><h3>{source.title}</h3><dl><dt>引用编号</dt><dd>{source.id}</dd><dt>文档编号</dt><dd>{source.document_id}</dd><dt>位置</dt><dd>{source.page === null ? "页码未知" : `第 ${source.page} 页`} · 分块 {source.chunk_index}</dd><dt>文档版本</dt><dd>{source.version}</dd></dl><blockquote>{source.snippet}</blockquote><p>{session?.isPreview ? "这是虚构演示摘录，不是企业原文或真实 RAG 检索结果。请在正式场景核对授权文档。" : "这是服务端返回的片段，不是全文。检索分数不是故障概率；该片段是否支持结论仍需人工判断。"}</p></section>}
+        {sourceError && <p role="alert">{sourceError}</p>}
+        {sourceDetail && <details className="authorized-source"><summary>展开授权文档原文分块</summary><p>型号：{sourceDetail.document?.equipment_model || "未提供"} · 版本：{sourceDetail.document?.version || "未提供"}</p>{sourceDetail.document?.version !== source?.version && <p role="alert">原文版本与引用版本不一致，请核对历史文档。</p>}{sourceDetail.chunks?.map((chunk, index) => <article key={chunk.id || index}><strong>{chunk.page == null ? "页码未知" : `第 ${chunk.page} 页`} · 分块 {chunk.chunk_index ?? index}</strong><p>{chunk.text || chunk.content}</p></article>)}</details>}
       </aside>
     </div>
   </>;

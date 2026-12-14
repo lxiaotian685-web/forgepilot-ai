@@ -1,17 +1,18 @@
 ﻿openapi: 3.0.3
 info:
   title: ForgePilot 业务后端 API
-  version: 0.1.0
+  version: 0.2.0
   description: |
-    制造领航 ForgePilot 第一版业务接口契约（设备、告警、工单）。
+    制造领航 ForgePilot 业务接口契约。R9 联调示例见同目录下的
+    inspection-corrections.md、work-order-verification.md 和 diagnosis-versions.md。
     - 所有业务接口按登录组织隔离；跨组织资源统一返回 404。
     - 列表接口统一分页，返回 `items/page/pageSize/total/totalPages`。
     - 资源对外标识使用业务编码（设备编号、告警号、工单号），与前端 `frontend/src/data.js` 字段对齐。
-    - 错误统一为 `{"error": {"code", "message", "details", "requestId"}}`。
-    - 契约状态：诊断、审计与工单来源字段为本轮 v0.1 **待确认契约**，需与 C 联调确认后冻结。
-    - 辅助诊断由独立 C 知识服务 `/api/v1/chat` 提供；本业务服务只负责诊断保存与人工确认。
+    - 失败返回 error.code、error.message，可带 error.details。
+    - 联调使用 AUTH_MODE=token，组织和操作人由服务端解析。身份请求头仅供隔离的 demo 模式使用。
+    - C 生成分析，B 保存各轮快照，由人工派单、回填核验结果并验收。
 servers:
-  - url: http://127.0.0.1:8000
+  - url: http://127.0.0.1:8001
     description: 本地开发
 tags:
   - name: devices
@@ -34,8 +35,6 @@ tags:
     description: 登录与当前会话
 security:
   - bearerAuth: []
-  - organizationId: []
-    userId: []
 paths:
   /api/v1/devices:
     get:
@@ -249,10 +248,14 @@ paths:
       tags: [work-orders]
       operationId: listWorkOrders
       summary: 工单列表
-      description: 权限：组织内任意有效成员。默认按更新时间倒序。
+      description: 组织内有效成员可查。按更新时间倒序，省略 archived 时包含全部工单。
       parameters:
         - $ref: '#/components/parameters/Page'
         - $ref: '#/components/parameters/PageSize'
+        - name: archived
+          in: query
+          description: true 仅查询已归档，false 仅查询未归档，可与状态等条件组合
+          schema: { type: boolean }
         - name: status
           in: query
           required: false
@@ -308,7 +311,9 @@ paths:
       tags: [work-orders]
       operationId: createWorkOrder
       summary: 创建工单
-      description: 权限：manager 及以上（manager/admin/owner）。设备必须属于当前组织且未删除，否则 404。
+      description: |
+        manager 及以上可创建。设备应属于当前组织，负责人需在岗且至少为 technician。
+        可以预设核验项。直接关联的诊断必须已确认且未关联其他工单，草稿诊断请使用 dispatch。
       requestBody:
         required: true
         content:
@@ -321,6 +326,7 @@ paths:
               description: 振动 RMS 超限，需停机检查轴承。
               ownerId: 00000000-0000-4000-8000-000000000102
               dueAt: '2026-10-17T18:00:00+08:00'
+              verificationItems: [{ name: 复测温度 }]
       responses:
         '201':
           description: 创建成功
@@ -334,11 +340,14 @@ paths:
                 owner: 张工
                 status: 待处理
                 updated: '2026-10-17T10:02:00+08:00'
+                verificationItems: [{ name: 复测温度, attachmentRefs: [] }]
+                archived: false
+                archivedAt: null
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
-          description: 工单号冲突
+          description: 工单号冲突、关联诊断未确认或已有工单
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -354,11 +363,13 @@ paths:
     patch:
       tags: [work-orders]
       operationId: updateWorkOrder
-      summary: 更新工单
+      summary: 更新工单、回填核验项、退回、验收、取消或归档
       description: |
-        权限：technician 及以上。
-        合法状态流转：待处理→处理中/已取消；处理中→待验收/已取消；待验收→已完成/处理中；已完成、已取消为终态。
-        非法流转返回 409。
+        technician 只能处理分配给自己的工单，可开始处理、回填核验项、提交验收。
+        待处理 → 处理中 → 待验收。存在核验项时，提交前必须逐项填写 result。
+        manager 及以上可将待验收退回处理中（有核验项时必填 returnReason），或填写 actionTaken 验收完成。
+        主管可填写 cancelReason 取消待处理或处理中的工单。已完成和已取消均为终态。
+        主管单独发送 archived=true 归档终态工单，重复归档返回原记录。
       parameters:
         - name: work_order_id
           in: path
@@ -372,8 +383,8 @@ paths:
             schema: { $ref: '#/components/schemas/WorkOrderUpdate' }
             example:
               status: 待验收
-              ownerId: 00000000-0000-4000-8000-000000000102
-              description: 已完成轴承更换与润滑脂加注，等待验收。
+              verificationItems:
+                - { name: 复测温度, result: 已记录, measuredValue: 52, unit: °C, attachmentRefs: [ATT-R9-01] }
       responses:
         '200':
           description: 更新后的工单
@@ -387,11 +398,15 @@ paths:
                 owner: 张工
                 status: 待验收
                 updated: '2026-10-17T10:15:00+08:00'
+                verificationItems:
+                  - { name: 复测温度, result: 已记录, measuredValue: 52, unit: °C, attachmentRefs: [ATT-R9-01] }
+                archived: false
+                archivedAt: null
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
-          description: 非法状态流转
+          description: 非法状态流转、提前归档、修改终态工单或在待验收时改写核验项
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -461,7 +476,7 @@ paths:
       description: |
         权限：technician 及以上。
         保存设备、组织、输入问题、诊断结论、证据引用快照、模型来源和状态（draft）。
-        保存后可通过 GET 接口刷新查询。
+        同一事务中保留第 1 版。当前版可通过诊断详情查询，版本详情还包含输入与分析快照。
       requestBody:
         required: true
         content:
@@ -512,6 +527,88 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/diagnoses/{diagnosis_id}/versions:
+    parameters:
+      - { name: diagnosis_id, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [diagnoses]
+      operationId: listDiagnosisVersions
+      summary: 同一诊断的历史版本摘要，按版本号倒序
+      description: 当前组织有效成员可查。旧库未追加过的诊断作为第 1 版返回。
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 分页的历史摘要
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, page, pageSize, total, totalPages]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/DiagnosisVersionSummary' } }
+                  page: { type: integer }
+                  pageSize: { type: integer }
+                  total: { type: integer }
+                  totalPages: { type: integer }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    post:
+      tags: [diagnoses]
+      operationId: appendDiagnosisVersion
+      summary: 以当前版本为父版追加一轮分析
+      description: technician 及以上可为尚未派单的草稿追加。只接受 C 生成后回传的数据，B 不调用模型。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DiagnosisVersionCreate' }
+            example:
+              parentVersion: 1
+              question: 现场复测后有变化吗？
+              inputs: { answers: [{ id: q1, value: 52, unit: °C }] }
+              conclusion: 需核验测点位置
+              evidenceIds: ['manual@2#p6', sensor-1]
+              evidence: { sources: [{ id: 'manual@2#p6', page: 6 }] }
+              analysis: { status: ok, statements: [{ type: pending }] }
+      responses:
+        '201':
+          description: 新建的版本快照
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiagnosisVersion' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: 父版本过期返回 VERSION_CONFLICT，已派单或非草稿返回 INVALID_STATE。
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+              example:
+                error: { code: VERSION_CONFLICT, message: 诊断版本已变化，请刷新后重试, details: { currentVersion: 2 } }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/v1/diagnoses/{diagnosis_id}/versions/{version}:
+    get:
+      tags: [diagnoses]
+      operationId: getDiagnosisVersion
+      summary: 当前组织有效成员读取指定轮次的完整快照
+      parameters:
+        - { name: diagnosis_id, in: path, required: true, schema: { type: string } }
+        - { name: version, in: path, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200':
+          description: 指定版本的输入、结论和证据
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiagnosisVersion' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
   /api/v1/diagnoses/{diagnosis_id}/dispatch:
     post:
       tags: [diagnoses]
@@ -520,7 +617,8 @@ paths:
       description: |
         权限：technician 及以上。
         从 AI 初步分析派发一条待处理的现场核验工单；派单时诊断仍为 draft。
-        重复派单幂等，不会重复建单。关联工单验收完成后才写入 confirmedBy / confirmedAt 并确认诊断。
+        按 expectedVersion 核对最新版本（可选）。重复派单返回原工单且不覆盖核验项。
+        派单后诊断版本冻结，关联工单验收完成后才写入 confirmedBy / confirmedAt 并确认诊断。
         任一步失败整体回滚，不会留下孤立工单。
       parameters:
         - name: diagnosis_id
@@ -534,6 +632,8 @@ paths:
             schema: { $ref: '#/components/schemas/DiagnosisConfirm' }
             example:
               title: AC-07 驱动端轴承检查
+              expectedVersion: 1
+              verificationItems: [{ name: 复测温度 }]
               priority: P1 紧急
               description: 按现场核验任务补充测量与检查记录
       responses:
@@ -562,7 +662,7 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
-          description: 诊断已拒绝或状态不允许派单
+          description: 诊断已拒绝、状态不允许派单或预期版本已过期
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -708,8 +808,9 @@ paths:
       summary: 设备参数列表
       description: |
         权限：组织内任意有效成员。
-        返回参数读数；latest=true 时每个参数名只返回最新一条。
-        本路径为 v0.1 待确认契约。
+        默认按采集时间降序读取有效值，仅包含未删除、权威且非模型推断的读数。
+        先应用时间、名称和来源筛选。latest=true 时每个名称仅取最新有效值，再分页。
+        单独指定 source=model_inference 可查看推断历史，推断不能进入最新有效值。
       parameters:
         - name: device_id
           in: path
@@ -738,6 +839,10 @@ paths:
         - name: latest
           in: query
           required: false
+          schema: { type: boolean, default: false }
+        - name: includeNonAuthoritative
+          in: query
+          description: 历史列表含非权威读数。latest=true 时忽略此开关。
           schema: { type: boolean, default: false }
       responses:
         '200':
@@ -772,7 +877,6 @@ paths:
       description: |
         权限：technician 及以上。
         source=model_inference 时强制 isAuthoritative=false。
-        本路径为 v0.1 待确认契约。
       parameters:
         - name: device_id
           in: path
@@ -881,12 +985,81 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '422': { $ref: '#/components/responses/ValidationError' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /api/v1/devices/{device_id}/parameters/{parameter_id}/corrections:
+    parameters:
+      - { name: device_id, in: path, required: true, schema: { type: string } }
+      - { name: parameter_id, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      tags: [device-parameters]
+      operationId: correctDeviceParameter
+      summary: 修正有效测点的数值并保存审计
+      description: technician 及以上。保留原测点编号、采集时间、单位及来源。相同值或非权威读数返回 409。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [value, reason]
+              additionalProperties: false
+              properties:
+                value: { type: number, description: 有限数，整数最多 12 位，小数最多 6 位 }
+                reason: { type: string, minLength: 1, maxLength: 500 }
+            example: { value: 78, reason: 核对读数 }
+      responses:
+        '200':
+          description: 更新后的读数及修正摘要
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeviceParameter' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    get:
+      tags: [device-parameters]
+      operationId: listParameterCorrections
+      summary: 查看当前组织内指定测点的历次改值
+      description: manager 及以上。按修正时间倒序排列，包含旧 PATCH 接口已审计的改值。
+      parameters:
+        - $ref: '#/components/parameters/Page'
+        - $ref: '#/components/parameters/PageSize'
+      responses:
+        '200':
+          description: 修正历史及原始审计快照
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, page, pageSize, total, totalPages]
+                properties:
+                  page: { type: integer }
+                  pageSize: { type: integer }
+                  total: { type: integer }
+                  totalPages: { type: integer }
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string, format: uuid }
+                        action: { type: string, enum: [device_parameter.correct, device_parameter.update] }
+                        correctedAt: { type: string, format: date-time }
+                        correctedBy: { type: string, format: uuid, nullable: true }
+                        reason: { type: string, nullable: true }
+                        before: { type: object }
+                        after: { type: object }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
   /api/v1/devices/{device_id}/parameters/{parameter_id}:
     patch:
       tags: [device-parameters]
       operationId: updateDeviceParameter
       summary: 更新设备参数
-      description: 权限：technician 及以上。source=model_inference 时强制 isAuthoritative=false。
+      description: technician 及以上。兼容旧表单，改值保留审计。模型推断不可改为实测来源。
       parameters:
         - name: device_id
           in: path
@@ -1150,8 +1323,7 @@ components:
     bearerAuth:
       type: http
       scheme: bearer
-      bearerFormat: JWT
-      description: 登录接口签发的 Bearer 令牌（v0.1 为 HMAC 签名过渡方案）。
+      description: 登录接口签发的 HMAC 签名 Bearer 令牌。
     organizationId:
       type: apiKey
       in: header
@@ -1185,10 +1357,12 @@ components:
       enum: [待确认, 处理中, 已确认, 已关闭]
     WorkOrderPriority:
       type: string
-      enum: [P1 紧急, P2 高, P3 中, P4 低]
+      description: 可提交代码或中文标签，响应为中文标签
+      enum: [P1 紧急, P2 高, P3 中, P4 低, p1, p2, p3, p4]
     WorkOrderStatus:
       type: string
-      enum: [待处理, 处理中, 待验收, 已完成, 已取消]
+      description: 可提交代码或中文标签，响应为中文标签
+      enum: [待处理, 处理中, 待验收, 已完成, 已取消, pending, processing, verifying, completed, cancelled]
     Device:
       type: object
       required: [id, name, health, state, alert]
@@ -1225,6 +1399,30 @@ components:
       type: object
       properties:
         note: { type: string, maxLength: 500, description: 确认备注（写入审计） }
+    VerificationItems:
+      type: array
+      maxItems: 50
+      description: |
+        核验项名称在工单内唯一。修改时提交完整非空数组，不可删除或重命名已有项。
+        measuredValue 与 unit 一起填写。提交验收时，每项必须有非空 result。
+      items:
+        type: object
+        required: [name]
+        additionalProperties: false
+        properties:
+          name: { type: string, minLength: 1, maxLength: 255 }
+          result: { type: string, minLength: 1, maxLength: 500, nullable: true }
+          measuredValue: { type: number, nullable: true, description: 有限数值，支持零值 }
+          unit: { type: string, minLength: 1, maxLength: 32, nullable: true }
+          attachmentRefs:
+            type: array
+            maxItems: 8
+            uniqueItems: true
+            default: []
+            description: 仅保存已有附件标识，不接收文件、路径、URL 或凭据
+            items:
+              type: string
+              pattern: '^(?:ATT-[A-Za-z0-9][A-Za-z0-9_-]{0,59}|[A-Fa-f0-9]{8}-(?:[A-Fa-f0-9]{4}-){3}[A-Fa-f0-9]{12})$'
     WorkOrder:
       type: object
       required: [id, title, priority, status, updated]
@@ -1233,8 +1431,19 @@ components:
         title: { type: string }
         priority: { $ref: '#/components/schemas/WorkOrderPriority' }
         owner: { type: string, nullable: true, description: 负责人显示名, example: 张工 }
+        ownerId: { type: string, format: uuid, nullable: true }
         status: { $ref: '#/components/schemas/WorkOrderStatus' }
         updated: { type: string, format: date-time, description: 更新时间 }
+        createdAt: { type: string, format: date-time }
+        description: { type: string, nullable: true }
+        plannedStartAt: { type: string, format: date-time, nullable: true }
+        dueAt: { type: string, format: date-time, nullable: true }
+        verificationItems: { $ref: '#/components/schemas/VerificationItems' }
+        returnReason: { type: string, nullable: true, description: 最近一次退回的补充要求 }
+        cancelReason: { type: string, nullable: true }
+        closedAt: { type: string, format: date-time, nullable: true }
+        archived: { type: boolean }
+        archivedAt: { type: string, format: date-time, nullable: true }
         deviceId: { type: string, nullable: true, example: AC-07 }
         alertId: { type: string, nullable: true, description: 来源告警编号 }
         diagnosisId: { type: string, nullable: true, description: 来源诊断编号 }
@@ -1242,6 +1451,8 @@ components:
       type: object
       required: [title, deviceId]
       properties:
+        verificationItems: { $ref: '#/components/schemas/VerificationItems' }
+        plannedStartAt: { type: string, format: date-time, nullable: true, description: 填写开始日期时须有不早于该日期的 dueAt }
         title: { type: string, minLength: 1, maxLength: 255 }
         deviceId: { type: string, description: 设备编号, example: AC-07 }
         priority:
@@ -1257,13 +1468,23 @@ components:
       type: object
       minProperties: 1
       properties:
+        verificationItems:
+          allOf:
+            - $ref: '#/components/schemas/VerificationItems'
+            - { type: array, minItems: 1, items: { type: object } }
+        plannedStartAt: { type: string, format: date-time, nullable: true }
+        returnReason: { type: string, minLength: 1, maxLength: 500, description: 仅退回时填写 }
+        cancelReason: { type: string, minLength: 1, maxLength: 500, description: 取消必填 }
+        actionTaken: { type: string, minLength: 1, maxLength: 2000, description: 验收完成必填，写入维修履历 }
+        rootCause: { type: string, maxLength: 2000, nullable: true, description: 仅在验收完成时填写 }
+        archived: { type: boolean, enum: [true], description: 仅限终态工单，单独提交 }
         title: { type: string, minLength: 1, maxLength: 255 }
         priority: { $ref: '#/components/schemas/WorkOrderPriority' }
         status: { $ref: '#/components/schemas/WorkOrderStatus' }
         ownerId: { type: string, format: uuid, nullable: true }
         description: { type: string, maxLength: 2000, nullable: true }
         dueAt: { type: string, format: date-time, nullable: true }
-        deviceState: { type: string, enum: [运行正常, 需关注, 告警异常, 离线], description: 仅在验收完成时由主管填写并同步设备档案 }
+        deviceState: { type: string, enum: [运行正常, 需关注, 告警异常, 离线, running, attention, alert, offline], description: 仅在验收完成时由主管填写并同步设备档案 }
     DevicePage:
       type: object
       required: [items, page, pageSize, total, totalPages]
@@ -1296,6 +1517,7 @@ components:
       required: [id, deviceId, question, conclusion, riskLevel, status, statusLabel]
       properties:
         id: { type: string, example: DIAG-20261017-01 }
+        version: { type: integer, minimum: 1, description: 最新轮次 }
         deviceId: { type: string, example: AC-07 }
         alertId: { type: string, nullable: true }
         question: { type: string }
@@ -1317,9 +1539,13 @@ components:
         updatedAt: { type: string, format: date-time }
     DiagnosisCreate:
       type: object
+      additionalProperties: false
       required: [deviceId, question, conclusion]
       properties:
         deviceId: { type: string }
+        inputs: { type: object, description: 本轮问题的补充回答和测点 }
+        evidenceIds: { $ref: '#/components/schemas/DiagnosisEvidenceIds' }
+        analysis: { type: object, description: C 返回的结构化分析快照 }
         question: { type: string, minLength: 1, maxLength: 2000 }
         conclusion: { type: string, minLength: 1, maxLength: 5000 }
         riskLevel:
@@ -1332,9 +1558,59 @@ components:
           nullable: true
           description: 证据引用快照（JSON 对象或数组）
         alertId: { type: string, nullable: true }
+    DiagnosisEvidenceIds:
+      type: array
+      maxItems: 200
+      items: { type: string, minLength: 1, maxLength: 512 }
+    DiagnosisVersionCreate:
+      type: object
+      additionalProperties: false
+      required: [parentVersion, question, conclusion]
+      properties:
+        parentVersion: { type: integer, minimum: 1 }
+        question: { type: string, minLength: 1, maxLength: 2000 }
+        conclusion: { type: string, minLength: 1, maxLength: 5000 }
+        inputs: { type: object }
+        evidenceIds: { $ref: '#/components/schemas/DiagnosisEvidenceIds' }
+        evidence: { nullable: true, description: 本轮证据快照（对象或数组） }
+        analysis: { type: object }
+        riskLevel:
+          type: string
+          enum: [low, medium, high, 低, 中, 高]
+          description: 省略时沿用上一版风险等级
+        confidence: { type: number, minimum: 0, maximum: 100, nullable: true }
+        modelSource: { type: string, maxLength: 120, nullable: true }
+    DiagnosisVersionSummary:
+      type: object
+      required: [diagnosisId, version, parentVersion, question, conclusion, evidenceIds, createdAt]
+      properties:
+        diagnosisId: { type: string }
+        version: { type: integer, minimum: 1 }
+        parentVersion: { type: integer, minimum: 1, nullable: true }
+        question: { type: string, nullable: true }
+        conclusion: { type: string, nullable: true }
+        riskLevel: { type: string, enum: [低, 中, 高] }
+        riskLevelCode: { type: string, enum: [low, medium, high] }
+        confidence: { type: number, nullable: true }
+        modelSource: { type: string, nullable: true }
+        evidenceIds: { type: array, items: { type: string } }
+        createdBy: { type: string, format: uuid, nullable: true }
+        createdAt: { type: string, format: date-time }
+    DiagnosisVersion:
+      allOf:
+        - $ref: '#/components/schemas/DiagnosisVersionSummary'
+        - type: object
+          required: [inputs, analysis, evidence]
+          properties:
+            inputs: { type: object }
+            analysis: { type: object }
+            evidence: { nullable: true, description: 本轮证据快照（对象或数组） }
     DiagnosisConfirm:
       type: object
       properties:
+        expectedVersion: { type: integer, minimum: 1, nullable: true }
+        verificationItems: { $ref: '#/components/schemas/VerificationItems' }
+        plannedStartAt: { type: string, format: date-time, nullable: true }
         title: { type: string, minLength: 1, maxLength: 255 }
         description: { type: string, maxLength: 2000, nullable: true }
         priority: { type: string, description: P1 紧急/P2 高/P3 中/P4 低，或 p1..p4 }
@@ -1431,6 +1707,11 @@ components:
         isAuthoritative: { type: boolean }
         recordedAt: { type: string, format: date-time }
         createdAt: { type: string, format: date-time }
+        originalValue: { type: number, description: 首次改值前的值，未改值时等于 value }
+        correctionCount: { type: integer, minimum: 0 }
+        correctionReason: { type: string, nullable: true }
+        correctedBy: { type: string, format: uuid, nullable: true }
+        correctedAt: { type: string, format: date-time, nullable: true }
     DeviceParameterCreate:
       type: object
       required: [name, value]
@@ -1449,6 +1730,7 @@ components:
       type: object
       minProperties: 1
       properties:
+        reason: { type: string, minLength: 1, maxLength: 500, description: 若填写需同时提供 value }
         value: { type: number, format: float }
         unit: { type: string, maxLength: 32, nullable: true }
         source:

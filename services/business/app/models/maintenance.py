@@ -234,6 +234,14 @@ class WorkOrder(AuditMixin, SoftDeleteMixin, Base):
     closed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    verification_items: Mapped[list[dict]] = mapped_column(
+        JsonType, nullable=False, default=list, server_default="[]"
+    )
+    return_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    cancel_reason: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    archived_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 class MaintenanceRecord(AuditMixin, SoftDeleteMixin, Base):

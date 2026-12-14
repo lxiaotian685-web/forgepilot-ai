@@ -36,12 +36,24 @@ class Evidence(BaseModel):
     id: str
     document_id: str
     organization_id: str | None = None
+    equipment_model: str = ""
     version: str
     title: str
     page: int | None = None
     chunk_index: int = 0
     snippet: str
     score: float
+
+
+class Citation(BaseModel):
+    id: str
+    document_id: str
+    equipment_model: str = ""
+    version: str
+    title: str
+    page: int | None = None
+    chunk_index: int
+    snippet: str
 
 
 class IngestRequest(BaseModel):

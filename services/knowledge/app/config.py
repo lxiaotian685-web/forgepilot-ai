@@ -53,3 +53,7 @@ def ingest_enabled() -> bool:
 
 def max_upload_bytes() -> int:
     return env_int("MAX_UPLOAD_BYTES", 5_000_000, minimum=1)
+
+
+def max_image_bytes() -> int:
+    return env_int("MAX_IMAGE_BYTES", 5_000_000, minimum=1)

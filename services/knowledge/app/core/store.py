@@ -10,7 +10,7 @@ from pathlib import Path
 from app.core.chunker import chunk_pages
 from app.core.parser import Page, parse_text
 from app.core.search import BM25Index
-from app.schemas.document import Chunk, Document, Evidence
+from app.schemas.document import Chunk, Citation, Document, Evidence
 
 MAX_CACHED_INDEXES = 64
 
@@ -144,6 +144,7 @@ class KnowledgeBase:
                             id=evidence_id,
                             document_id=doc.id,
                             organization_id=doc.organization_id,
+                            equipment_model=doc.equipment_model,
                             version=doc.version,
                             title=doc.title,
                             page=chunk.page,
@@ -187,6 +188,33 @@ class KnowledgeBase:
                 chunk for chunk in self._chunks if chunk.document_id == document_id
             ]
             return document, chunks
+
+    def get_citation(
+        self, document_id: str, chunk_index: int, organization_id: str
+    ) -> Citation | None:
+        with self._lock:
+            document = self._documents.get(document_id)
+            if document is None or document.organization_id != organization_id:
+                return None
+            for chunk in self._chunks:
+                if (
+                    chunk.document_id == document_id
+                    and chunk.chunk_index == chunk_index
+                ):
+                    return Citation(
+                        id=(
+                            f"{document.id}@{document.version}"
+                            f"#p{chunk.page}c{chunk.chunk_index}"
+                        ),
+                        document_id=document.id,
+                        equipment_model=document.equipment_model,
+                        version=document.version,
+                        title=document.title,
+                        page=chunk.page,
+                        chunk_index=chunk.chunk_index,
+                        snippet=chunk.text[:200],
+                    )
+            return None
 
     def delete_document(self, document_id: str, organization_id: str) -> bool:
         with self._lock:

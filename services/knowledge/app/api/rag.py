@@ -20,11 +20,16 @@ from app.core.store import KnowledgeBase
 from app.core.upload import UploadError, parse_document, safe_filename
 from app.deps import get_kb, get_rag
 from app.schemas.chat import ChatRequest, ChatResponse
+from app.schemas.diagnosis import (
+    GuidedDiagnosisRequest,
+    GuidedDiagnosisResponse,
+)
 from app.schemas.document import (
     MAX_EQUIPMENT_MODEL_LENGTH,
     MAX_SOURCE_LENGTH,
     MAX_TITLE_LENGTH,
     MAX_VERSION_LENGTH,
+    Citation,
     Document,
     DocumentDetail,
     IngestRequest,
@@ -32,6 +37,7 @@ from app.schemas.document import (
     SearchRequest,
     SearchResponse,
 )
+from app.services.guided import GuidedDiagnosisService, GuidedInputError
 from app.services.rag import RAGService
 
 router = APIRouter(prefix="/api/v1", tags=["rag"])
@@ -209,6 +215,24 @@ def get_document(
     )
 
 
+@router.get(
+    "/documents/{document_id}/chunks/{chunk_index}",
+    response_model=Citation,
+)
+def get_citation(
+    document_id: str,
+    chunk_index: int,
+    context: RequestContext = Depends(get_request_context),
+    kb: KnowledgeBase = Depends(get_kb),
+):
+    citation = kb.get_citation(
+        document_id, chunk_index, context.organization_id
+    )
+    if citation is None:
+        raise HTTPException(status_code=404, detail="引用不存在")
+    return citation
+
+
 @router.delete("/documents/{document_id}", status_code=204)
 def delete_document(
     document_id: str,
@@ -242,6 +266,36 @@ def chat(
             user_id=context.user_id,
         ),
     )
+    status_code = _HTTP_STATUS.get(result.status)
+    if status_code is not None:
+        return JSONResponse(
+            status_code=status_code,
+            content=result.model_dump(mode="json"),
+        )
+    return result
+
+
+@router.post(
+    "/diagnosis/guided",
+    response_model=GuidedDiagnosisResponse,
+)
+def guided_diagnosis(
+    payload: GuidedDiagnosisRequest,
+    context: RequestContext = Depends(get_request_context),
+    rag: RAGService = Depends(get_rag),
+):
+    service = GuidedDiagnosisService(rag)
+    try:
+        result = service.guided_diagnose(
+            payload,
+            auth=DeviceAuth(
+                token=context.token,
+                organization_id=context.organization_id,
+                user_id=context.user_id,
+            ),
+        )
+    except GuidedInputError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     status_code = _HTTP_STATUS.get(result.status)
     if status_code is not None:
         return JSONResponse(

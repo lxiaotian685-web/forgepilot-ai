@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
 
 from app.api.agent import router as agent_router
 from app.api.rag import router as rag_router
+from app.api.vision import router as vision_router
 from app.config import env_bool, env_int
 from app.core.demo import load_startup_documents
 from app.deps import kb, rag
@@ -95,6 +96,7 @@ app.add_middleware(
 
 app.include_router(rag_router)
 app.include_router(agent_router)
+app.include_router(vision_router)
 
 
 @app.get("/health")

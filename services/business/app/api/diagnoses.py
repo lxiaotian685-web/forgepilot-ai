@@ -2,7 +2,7 @@
 
 import uuid
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Path, Query
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
@@ -18,12 +18,28 @@ from app.api.labels import (
 )
 from app.api.serializers import (
     diagnosis_to_dict,
+    iso,
     page_response,
     work_order_to_dict,
 )
-from app.db import get_db
-from app.models import Alert, Device, Diagnosis, Membership, User, WorkOrder, utcnow
-from app.schemas.requests import DiagnosisConfirm, DiagnosisCreate
+from app.db import get_db, lock_for_update
+from app.models import (
+    Alert,
+    Device,
+    Diagnosis,
+    DiagnosisVersion,
+    Membership,
+    User,
+    WorkOrder,
+    utcnow,
+)
+from app.schemas.requests import (
+    DiagnosisAnalysis,
+    DiagnosisConfirm,
+    DiagnosisCreate,
+    DiagnosisVersionCreate,
+    serialize_verification_items,
+)
 
 router = APIRouter(prefix="/api/v1/diagnoses", tags=["diagnoses"])
 
@@ -52,16 +68,120 @@ def _get_device_by_id(
     )
 
 
-def _get_diagnosis(
-    db: Session, organization_id: uuid.UUID, code: str
-) -> Diagnosis | None:
-    return db.scalar(
-        select(Diagnosis).where(
-            Diagnosis.organization_id == organization_id,
-            Diagnosis.code == code,
-            Diagnosis.deleted_at.is_(None),
+def _diagnoses_with_version():
+    # Fetch the current projection and its version in the same read.
+    latest = (
+        select(func.max(DiagnosisVersion.version))
+        .where(
+            DiagnosisVersion.organization_id == Diagnosis.organization_id,
+            DiagnosisVersion.diagnosis_id == Diagnosis.id,
         )
+        .correlate(Diagnosis)
+        .scalar_subquery()
     )
+    return select(Diagnosis, latest)
+
+
+def _get_diagnosis(
+    db: Session, organization_id: uuid.UUID, code: str, *, lock: bool = False
+) -> tuple[Diagnosis, int | None]:
+    filters = (
+        Diagnosis.organization_id == organization_id,
+        Diagnosis.code == code,
+        Diagnosis.deleted_at.is_(None),
+    )
+    if lock:
+        # Dispatch and append serialize on the same parent. Read the version
+        # after waiting for the lock, so it includes the previous writer.
+        if lock_for_update(db, select(Diagnosis.id).where(*filters)) is None:
+            raise api_error(404, "NOT_FOUND", "诊断不存在")
+    row = db.execute(_diagnoses_with_version().where(*filters)).one_or_none()
+    if row is None:
+        raise api_error(404, "NOT_FOUND", "诊断不存在")
+    return row[0], row[1]
+
+
+def _version_row(
+    diagnosis: Diagnosis, number: int, payload: DiagnosisAnalysis | None = None
+) -> DiagnosisVersion:
+    evidence = diagnosis.evidence
+    analysis = payload.analysis if payload else {}
+    inputs = payload.inputs if payload else {}
+    evidence_ids = payload.evidence_ids if payload else []
+    # Existing clients put context and C's original source IDs in evidence.
+    if isinstance(evidence, dict) and not inputs:
+        context = evidence.get("diagnosisContext")
+        if isinstance(context, dict):
+            inputs = context
+    if not evidence_ids:
+        sources = evidence.get("sources") if isinstance(evidence, dict) else evidence
+        if not sources:
+            sources = analysis.get("sources")
+        if isinstance(sources, list):
+            evidence_ids = list(
+                dict.fromkeys(
+                    item["id"]
+                    for item in sources
+                    if isinstance(item, dict)
+                    and isinstance(item.get("id"), str)
+                    and item["id"].strip()
+                )
+            )
+    return DiagnosisVersion(
+        diagnosis_id=diagnosis.id,
+        organization_id=diagnosis.organization_id,
+        version=number,
+        created_by=diagnosis.created_by if number == 1 else diagnosis.updated_by,
+        created_at=diagnosis.created_at if number == 1 else utcnow(),
+        snapshot={
+            "question": diagnosis.question,
+            "conclusion": diagnosis.conclusion,
+            "inputs": inputs,
+            "evidenceIds": evidence_ids,
+            "evidence": evidence,
+            "analysis": analysis,
+            "riskLevel": RISK_LEVEL_LABELS[diagnosis.risk_level],
+            "riskLevelCode": diagnosis.risk_level,
+            "modelSource": diagnosis.model_source,
+            "confidence": (
+                float(diagnosis.confidence)
+                if diagnosis.confidence is not None
+                else None
+            ),
+        },
+    )
+
+
+def _version_dict(code: str, row: DiagnosisVersion, *, summary: bool = False):
+    fields = row.snapshot.copy()
+    if summary:
+        for key in ("evidence", "inputs", "analysis"):
+            fields.pop(key, None)
+    return {
+        **fields,
+        "diagnosisId": code,
+        "version": row.version,
+        "parentVersion": row.version - 1 if row.version > 1 else None,
+        "createdBy": str(row.created_by) if row.created_by else None,
+        "createdAt": iso(row.created_at),
+    }
+
+
+def _versions(diagnosis: Diagnosis):
+    return select(DiagnosisVersion).where(
+        DiagnosisVersion.organization_id == diagnosis.organization_id,
+        DiagnosisVersion.diagnosis_id == diagnosis.id,
+    )
+
+
+def _require_current(expected: int, current: int):
+    if expected != current:
+        raise api_error(
+            409,
+            "VERSION_CONFLICT",
+            "诊断版本已变化，请刷新后重试",
+            {"currentVersion": current},
+        )
 
 
 def _get_alert(
@@ -220,6 +340,7 @@ def create_diagnosis(
         )
         db.add(diagnosis)
         db.flush()
+        db.add(_version_row(diagnosis, 1, payload))
         write_audit(
             db,
             organization_id=context.organization_id,
@@ -232,6 +353,7 @@ def create_diagnosis(
                 "status": diagnosis.status,
                 "deviceId": device.code,
                 "modelSource": diagnosis.model_source,
+                "version": 1,
             },
         )
         db.commit()
@@ -239,7 +361,7 @@ def create_diagnosis(
         db.rollback()
         raise
     db.refresh(diagnosis)
-    return diagnosis_to_dict(diagnosis, device, alert, None, None)
+    return diagnosis_to_dict(diagnosis, device, alert, None, None, version=1)
 
 
 @router.get("")
@@ -252,7 +374,7 @@ def list_diagnoses(
     context: RequestContext = Depends(get_context),
     db: Session = Depends(get_db),
 ):
-    stmt = select(Diagnosis).where(
+    stmt = _diagnoses_with_version().where(
         Diagnosis.organization_id == context.organization_id,
         Diagnosis.deleted_at.is_(None),
     )
@@ -284,11 +406,11 @@ def list_diagnoses(
         )
         or 0
     )
-    rows = db.scalars(
+    rows = db.execute(
         stmt.offset((page - 1) * page_size).limit(page_size)
     ).all()
     devices, alerts, confirmers, work_order_by_diagnosis = _load_related(
-        db, context.organization_id, rows
+        db, context.organization_id, [diagnosis for diagnosis, _ in rows]
     )
     items = [
         diagnosis_to_dict(
@@ -299,8 +421,9 @@ def list_diagnoses(
             if diagnosis.confirmed_by
             else None,
             work_order_by_diagnosis.get(diagnosis.id),
+            version=version or 1,
         )
-        for diagnosis in rows
+        for diagnosis, version in rows
     ]
     return page_response(items, page, page_size, total)
 
@@ -311,9 +434,7 @@ def get_diagnosis(
     context: RequestContext = Depends(get_context),
     db: Session = Depends(get_db),
 ):
-    diagnosis = _get_diagnosis(db, context.organization_id, diagnosis_id)
-    if diagnosis is None:
-        raise api_error(404, "NOT_FOUND", "诊断不存在")
+    diagnosis, version = _get_diagnosis(db, context.organization_id, diagnosis_id)
     devices, alerts, confirmers, work_order_by_diagnosis = _load_related(
         db, context.organization_id, [diagnosis]
     )
@@ -325,7 +446,104 @@ def get_diagnosis(
         if diagnosis.confirmed_by
         else None,
         work_order_by_diagnosis.get(diagnosis.id),
+        version=version or 1,
     )
+
+
+@router.get("/{diagnosis_id}/versions")
+def list_diagnosis_versions(
+    diagnosis_id: str,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100, alias="pageSize"),
+    context: RequestContext = Depends(get_context),
+    db: Session = Depends(get_db),
+):
+    diagnosis, latest = _get_diagnosis(db, context.organization_id, diagnosis_id)
+    # Legacy diagnoses have one implicit version until their first append.
+    if latest is None:
+        rows = [_version_row(diagnosis, 1)] if page == 1 else []
+    else:
+        rows = db.scalars(
+            _versions(diagnosis)
+            .where(DiagnosisVersion.version <= latest)
+            .order_by(DiagnosisVersion.version.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).all()
+    items = [_version_dict(diagnosis.code, row, summary=True) for row in rows]
+    return page_response(items, page, page_size, latest or 1)
+
+
+@router.get("/{diagnosis_id}/versions/{version}")
+def get_diagnosis_version(
+    diagnosis_id: str,
+    version: int = Path(ge=1),
+    context: RequestContext = Depends(get_context),
+    db: Session = Depends(get_db),
+):
+    diagnosis, latest = _get_diagnosis(db, context.organization_id, diagnosis_id)
+    if latest is None and version == 1:
+        return _version_dict(diagnosis.code, _version_row(diagnosis, 1))
+    row = db.scalar(_versions(diagnosis).where(DiagnosisVersion.version == version))
+    if row is None:
+        raise api_error(404, "NOT_FOUND", "诊断版本不存在")
+    return _version_dict(diagnosis.code, row)
+
+
+@router.post("/{diagnosis_id}/versions", status_code=201)
+def append_diagnosis_version(
+    diagnosis_id: str,
+    payload: DiagnosisVersionCreate,
+    context: RequestContext = Depends(get_context),
+    db: Session = Depends(get_db),
+):
+    require_role(context, "technician")
+    diagnosis, latest = _get_diagnosis(
+        db, context.organization_id, diagnosis_id, lock=True
+    )
+    if diagnosis.status != "draft" or db.scalar(
+        select(WorkOrder.id).where(
+            WorkOrder.organization_id == context.organization_id,
+            WorkOrder.diagnosis_id == diagnosis.id,
+            WorkOrder.deleted_at.is_(None),
+        )
+    ):
+        raise api_error(409, "INVALID_STATE", "仅未派单的诊断草稿可追加版本")
+    _require_current(payload.parent_version, latest or 1)
+    number = payload.parent_version + 1
+    try:
+        if latest is None:
+            db.add(_version_row(diagnosis, 1))
+        diagnosis.question = payload.question
+        diagnosis.conclusion = payload.conclusion
+        diagnosis.confidence = payload.confidence
+        diagnosis.model_source = payload.model_source
+        diagnosis.evidence = payload.evidence
+        if "risk_level" in payload.model_fields_set:
+            diagnosis.risk_level = label_to_code(
+                payload.risk_level, RISK_LEVEL_LABELS, "riskLevel"
+            )
+        diagnosis.updated_by = context.user_id
+        diagnosis.updated_at = utcnow()
+        row = _version_row(diagnosis, number, payload)
+        db.add(row)
+        db.flush()
+        write_audit(
+            db,
+            organization_id=context.organization_id,
+            actor_user_id=context.user_id,
+            action="diagnosis.version.create",
+            entity_type="diagnosis",
+            entity_id=diagnosis.id,
+            before={"version": payload.parent_version},
+            after={"code": diagnosis.code, "version": number},
+        )
+        result = _version_dict(diagnosis.code, row)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return result
 
 
 @router.post("/{diagnosis_id}/dispatch")
@@ -336,9 +554,11 @@ def dispatch_diagnosis_verification(
     db: Session = Depends(get_db),
 ):
     require_role(context, "technician")
-    diagnosis = _get_diagnosis(db, context.organization_id, diagnosis_id)
-    if diagnosis is None:
-        raise api_error(404, "NOT_FOUND", "诊断不存在")
+    diagnosis, latest = _get_diagnosis(
+        db, context.organization_id, diagnosis_id, lock=True
+    )
+    if payload and payload.expected_version is not None:
+        _require_current(payload.expected_version, latest or 1)
     if diagnosis.status == "rejected":
         raise api_error(
             409,
@@ -375,7 +595,7 @@ def dispatch_diagnosis_verification(
         )
         return {
             "diagnosis": diagnosis_to_dict(
-                diagnosis, device, alert, confirmer, existing_order
+                diagnosis, device, alert, confirmer, existing_order, version=latest or 1
             ),
             "workOrder": work_order_to_dict(existing_order, device, owner, alert, diagnosis),
         }
@@ -422,6 +642,11 @@ def dispatch_diagnosis_verification(
                 owner_user_id=owner.id if owner else None,
                 planned_start_at=payload.planned_start_at if payload else None,
                 due_at=payload.due_at if payload else None,
+                verification_items=(
+                    serialize_verification_items(payload.verification_items)
+                    if payload
+                    else []
+                ),
                 created_by=context.user_id,
                 updated_by=context.user_id,
             )
@@ -440,6 +665,8 @@ def dispatch_diagnosis_verification(
                     "priority": existing_order.priority,
                     "deviceId": device.code,
                     "diagnosisId": diagnosis.code,
+                    "diagnosisVersion": latest or 1,
+                    "verificationItems": existing_order.verification_items,
                 },
             )
         db.commit()
@@ -457,7 +684,7 @@ def dispatch_diagnosis_verification(
     )
     return {
         "diagnosis": diagnosis_to_dict(
-            diagnosis, device, alert, confirmer, existing_order
+            diagnosis, device, alert, confirmer, existing_order, version=latest or 1
         ),
         "workOrder": work_order_to_dict(existing_order, device, owner, alert, diagnosis),
     }

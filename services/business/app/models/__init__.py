@@ -1,6 +1,7 @@
 from app.models.assets import Device, DeviceComponent, DeviceParameter, Plant
 from app.models.base import AuditMixin, SoftDeleteMixin, TimestampMixin, utcnow
 from app.models.core import Membership, Organization, User
+from app.models.diagnosis_version import DiagnosisVersion
 from app.models.maintenance import (
     Alert,
     AuditLog,
@@ -17,6 +18,7 @@ __all__ = [
     "DeviceComponent",
     "DeviceParameter",
     "Diagnosis",
+    "DiagnosisVersion",
     "Membership",
     "MaintenanceRecord",
     "Organization",

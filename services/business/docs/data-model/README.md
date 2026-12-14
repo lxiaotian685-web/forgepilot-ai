@@ -1,7 +1,6 @@
 # ForgePilot 数据模型：ER 图与字段字典
 
-> 任务包 B ｜ Issue #1 ｜ 分支 `task/issue-1-er-model`
-> 迁移实现见 `migrations/versions/0001_initial.py`；接口契约见 `docs/api-contracts/business-api.yaml`。
+迁移目录为 [migrations/versions](../../migrations/versions)，本轮增量为 `0005_verification_history`。另见[业务接口契约](../api-contracts/business-api.yaml)与[升级和恢复步骤](../persistence.md)。
 
 ## 1. 通用约定
 
@@ -49,6 +48,8 @@ erDiagram
     DEVICES       ||--o{ WORK_ORDERS : "产生工单"
     ALERTS        ||--o{ WORK_ORDERS : "告警转工单"
     DIAGNOSES     ||--o{ WORK_ORDERS : "诊断转工单"
+    DIAGNOSES     ||--o{ DIAGNOSIS_VERSIONS : "各轮快照"
+    ORGANIZATIONS ||--o{ DIAGNOSIS_VERSIONS : "隔离历史"
     DEVICES       ||--o{ MAINTENANCE_RECORDS : "设备历史"
     WORK_ORDERS   ||--o| MAINTENANCE_RECORDS : "完成回写"
     DIAGNOSES     ||--o{ MAINTENANCE_RECORDS : "来源诊断"
@@ -135,6 +136,15 @@ erDiagram
         jsonb evidence
         timestamptz deleted_at
     }
+    DIAGNOSIS_VERSIONS {
+        uuid id PK
+        uuid organization_id FK
+        uuid diagnosis_id FK
+        int version
+        jsonb snapshot
+        uuid created_by FK
+        timestamptz created_at
+    }
     WORK_ORDERS {
         uuid id PK
         uuid organization_id FK
@@ -145,6 +155,10 @@ erDiagram
         varchar priority
         varchar status
         uuid owner_user_id FK
+        jsonb verification_items
+        varchar return_reason
+        varchar cancel_reason
+        timestamptz archived_at
         timestamptz deleted_at
     }
     MAINTENANCE_RECORDS {
@@ -331,6 +345,10 @@ erDiagram
 约束：`UNIQUE (organization_id, code) WHERE deleted_at IS NULL`。
 现场核验语义：AI 初步分析以 `draft` 保存并可通过诊断派单接口创建唯一关联核验工单；工单验收完成后才转为 `confirmed` 并写入 `confirmed_by/confirmed_at`。通用工单创建接口仍不允许对未确认诊断重复建单。
 
+#### diagnosis_versions（诊断版本）
+
+每轮记录由 UUID 主键、组织、诊断、版本号、快照、创建人和时间组成。版本号从 1 开始，`(diagnosis_id, version)` 唯一。第 n 轮的父版本是同一诊断的第 n−1 轮。快照保留输入、证据标识和分析，按组织和未删除的父诊断查询。版本只追加，不单独编辑或软删除。旧诊断在无快照时提供首版视图，首次追加时将旧版与新版在同一事务入库。
+
 ### 4.10 work_orders（维护工单）
 
 | 列名 | 类型 | 约束 | 说明 |
@@ -346,9 +364,14 @@ erDiagram
 | `priority` | `varchar(10)` | NOT NULL, DEFAULT `p3`, CHECK | `p1`/`p2`/`p3`/`p4` |
 | `status` | `varchar(20)` | NOT NULL, DEFAULT `pending`, CHECK | `pending`/`processing`/`verifying`/`completed`/`cancelled` |
 | `owner_user_id` | `uuid` | NULL, FK → `users.id` ON DELETE SET NULL | 负责人 |
+| `planned_start_at` | `timestamptz` | NULL | 计划开始 |
 | `due_at` | `timestamptz` | NULL | 计划完成 |
 | `started_at` | `timestamptz` | NULL | 开始时间 |
 | `closed_at` | `timestamptz` | NULL | 关闭时间 |
+| `verification_items` | `jsonb` | NOT NULL，默认空数组 | 核验项、结果、实测值、单位和附件标识，SQLite 使用 JSON |
+| `return_reason` | `varchar(500)` | NULL | 退回说明，历次变更见审计 |
+| `cancel_reason` | `varchar(500)` | NULL | 误建等取消原因 |
+| `archived_at` | `timestamptz` | NULL | 归档时间，独立于工单终态和软删除标记 |
 | `deleted_at` | `timestamptz` | NULL | 软删除时间 |
 | 审计字段 | | | 四列 |
 

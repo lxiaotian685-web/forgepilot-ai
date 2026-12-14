@@ -17,8 +17,8 @@ from app.api.labels import (
     WORK_ORDER_TRANSITIONS,
     label_to_code,
 )
-from app.api.serializers import page_response, work_order_to_dict
-from app.db import get_db
+from app.api.serializers import iso, page_response, work_order_to_dict
+from app.db import get_db, lock_for_update
 from app.models import (
     Alert,
     Device,
@@ -29,9 +29,30 @@ from app.models import (
     WorkOrder,
     utcnow,
 )
-from app.schemas.requests import WorkOrderCreate, WorkOrderUpdate
+from app.schemas.requests import (
+    WorkOrderCreate,
+    WorkOrderUpdate,
+    serialize_verification_items,
+)
 
 router = APIRouter(prefix="/api/v1/work-orders", tags=["work-orders"])
+TERMINAL = {"completed", "cancelled"}
+
+
+def _audit_snapshot(order: WorkOrder) -> dict:
+    return {
+        "code": order.code,
+        "status": order.status,
+        "priority": order.priority,
+        "ownerId": str(order.owner_user_id) if order.owner_user_id else None,
+        "plannedStartAt": iso(order.planned_start_at),
+        "dueAt": iso(order.due_at),
+        "verificationItems": order.verification_items,
+        "returnReason": order.return_reason,
+        "cancelReason": order.cancel_reason,
+        "closedAt": iso(order.closed_at),
+        "archivedAt": iso(order.archived_at),
+    }
 
 
 def _validate_schedule(start, end) -> None:
@@ -181,6 +202,7 @@ def list_work_orders(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100, alias="pageSize"),
     status: str | None = Query(default=None),
+    archived: bool | None = Query(default=None),
     priority: str | None = Query(default=None),
     owner_id: uuid.UUID | None = Query(default=None, alias="ownerId"),
     device_id: str | None = Query(default=None, alias="deviceId"),
@@ -192,6 +214,11 @@ def list_work_orders(
         WorkOrder.organization_id == context.organization_id,
         WorkOrder.deleted_at.is_(None),
     )
+    if archived is not None:
+        stmt = stmt.where(
+            WorkOrder.archived_at.is_not(None)
+            if archived else WorkOrder.archived_at.is_(None)
+        )
     if status:
         stmt = stmt.where(
             WorkOrder.status
@@ -323,6 +350,7 @@ def create_work_order(
         code=next_work_order_code(db, context.organization_id, now),
         title=payload.title,
         description=payload.description,
+        verification_items=serialize_verification_items(payload.verification_items),
         priority=priority,
         status="pending",
         owner_user_id=owner.id if owner else None,
@@ -340,18 +368,108 @@ def create_work_order(
         action="work_order.create",
         entity_type="work_order",
         entity_id=order.id,
-        after={
-            "code": order.code,
-            "status": order.status,
-            "priority": order.priority,
-            "deviceId": device.code,
-            "plannedStartAt": order.planned_start_at.isoformat() if order.planned_start_at else None,
-            "dueAt": order.due_at.isoformat() if order.due_at else None,
-        },
+        after={**_audit_snapshot(order), "deviceId": device.code},
     )
     db.commit()
     db.refresh(order)
     return work_order_to_dict(order, device, owner, alert, diagnosis)
+
+
+def _apply_workflow(
+    order: WorkOrder, payload: WorkOrderUpdate, context: RequestContext
+) -> str | None:
+    """Apply the transition and return its audit action, or None for a retry."""
+    fields = payload.model_fields_set
+    is_manager = ROLE_LEVELS.get(context.role, -1) >= ROLE_LEVELS["manager"]
+    if not is_manager:
+        if order.owner_user_id != context.user_id:
+            raise api_error(403, "FORBIDDEN", "只能处理指派给自己的工单")
+        if fields - {"status", "verification_items"}:
+            raise api_error(403, "FORBIDDEN", "维修人员只能更新执行状态和核验项")
+
+    current = order.status
+    target = (
+        label_to_code(payload.status, WORK_ORDER_STATUS_LABELS, "status")
+        if payload.status is not None else current
+    )
+    returning = current == "verifying" and target == "processing"
+    if not is_manager and (returning or payload.status and target in TERMINAL):
+        raise api_error(403, "FORBIDDEN", "退回、验收和取消工单需要主管权限")
+
+    if "archived" in fields:
+        if fields != {"archived"} or payload.archived is not True:
+            raise api_error(422, "VALIDATION_ERROR", "归档需要单独提交 archived=true")
+        if current not in TERMINAL:
+            raise api_error(409, "INVALID_STATE", "只能归档已完成或已取消的工单")
+        if order.archived_at is not None:
+            return None
+        order.archived_at = utcnow()
+        return "work_order.archive"
+
+    if target != current and target not in WORK_ORDER_TRANSITIONS[current]:
+        labels = {"from": WORK_ORDER_STATUS_LABELS[current],
+                  "to": WORK_ORDER_STATUS_LABELS[target]}
+        raise api_error(
+            409, "INVALID_TRANSITION",
+            f"工单状态不能从 {labels['from']} 流转到 {labels['to']}", labels,
+        )
+    if current in TERMINAL:
+        if fields == {"status"} and payload.status:
+            return None
+        raise api_error(409, "INVALID_STATE", "已关闭工单仅允许归档")
+
+    if "cancel_reason" in fields and target != "cancelled":
+        raise api_error(422, "VALIDATION_ERROR", "取消原因只能在取消工单时填写")
+    if "return_reason" in fields and not returning:
+        raise api_error(422, "VALIDATION_ERROR", "退回原因只能在退回工单时填写")
+    if {"root_cause", "action_taken", "device_state"} & fields and target != "completed":
+        raise api_error(422, "VALIDATION_ERROR", "维修结果与设备状态只能在验收完成时填写")
+
+    if "verification_items" in fields:
+        if current == "verifying" or target == "cancelled":
+            raise api_error(409, "INVALID_STATE", "待验收或取消时不能改写核验项")
+        if target == "pending" and not is_manager:
+            raise api_error(409, "INVALID_STATE", "请先开始处理工单")
+        if not payload.verification_items:
+            raise api_error(422, "VALIDATION_ERROR", "核验项不能为空")
+        items = serialize_verification_items(payload.verification_items)
+        if {item["name"] for item in order.verification_items} - {
+            item["name"] for item in items
+        }:
+            raise api_error(422, "VALIDATION_ERROR", "不能删除或重命名已有核验项")
+        order.verification_items = items
+
+    if target == current:
+        return "work_order.update"
+
+    order.status = target
+    if target == "processing":
+        if order.started_at is None:
+            order.started_at = utcnow()
+        if returning:
+            reason = (payload.return_reason or "").strip()
+            if not reason and (order.verification_items or "return_reason" in fields):
+                raise api_error(422, "VALIDATION_ERROR", "退回工单必须填写补充要求")
+            order.return_reason = reason or None
+            return "work_order.return"
+        return "work_order.update"
+
+    if target == "verifying":
+        if any(not item.get("result") for item in order.verification_items):
+            raise api_error(422, "VALIDATION_ERROR", "请逐项填写核验结果后再提交验收")
+        return "work_order.submit"
+
+    order.closed_at = utcnow()
+    if target == "cancelled":
+        reason = (payload.cancel_reason or "").strip()
+        if not reason:
+            raise api_error(422, "VALIDATION_ERROR", "取消工单必须填写原因")
+        order.cancel_reason = reason
+        return "work_order.cancel"
+
+    if not (payload.action_taken or "").strip():
+        raise api_error(422, "VALIDATION_ERROR", "验收工单必须填写实际维修措施")
+    return "work_order.complete"
 
 
 @router.patch("/{work_order_id}")
@@ -362,78 +480,27 @@ def update_work_order(
     db: Session = Depends(get_db),
 ):
     require_role(context, "technician")
-    order = db.scalar(
+    order = lock_for_update(
+        db,
         select(WorkOrder).where(
             WorkOrder.organization_id == context.organization_id,
             WorkOrder.code == work_order_id,
             WorkOrder.deleted_at.is_(None),
-        )
+        ),
     )
     if order is None:
         raise api_error(404, "NOT_FOUND", "工单不存在")
 
-    before = {
-        "status": order.status,
-        "priority": order.priority,
-        "ownerId": str(order.owner_user_id) if order.owner_user_id else None,
-        "plannedStartAt": order.planned_start_at.isoformat() if order.planned_start_at else None,
-        "dueAt": order.due_at.isoformat() if order.due_at else None,
-    }
-    fields = payload.model_fields_set
-    is_manager = ROLE_LEVELS.get(context.role, -1) >= ROLE_LEVELS["manager"]
-    if not is_manager:
-        if fields - {"status"}:
-            raise api_error(403, "FORBIDDEN", "维修人员只能更新本人工单的执行状态")
-        if order.owner_user_id != context.user_id:
-            raise api_error(403, "FORBIDDEN", "只能处理指派给自己的工单")
-        if payload.status in {"已完成", "已取消", "completed", "cancelled"}:
-            raise api_error(403, "FORBIDDEN", "验收和取消工单需要主管权限")
-    if payload.status in {"已取消", "cancelled"} and not payload.cancel_reason:
-        raise api_error(422, "VALIDATION_ERROR", "取消工单必须填写原因")
-    completing = payload.status in {"已完成", "completed"} and order.status != "completed"
-    if completing and not (payload.action_taken or "").strip():
-        raise api_error(422, "VALIDATION_ERROR", "验收工单必须填写实际维修措施")
-    if {"root_cause", "action_taken"} & fields and not completing:
-        raise api_error(422, "VALIDATION_ERROR", "维修结果只能在验收完成时填写")
-    if "device_state" in fields and not completing:
-        raise api_error(422, "VALIDATION_ERROR", "设备状态只能在验收完成时更新")
-
-    if "status" in fields and payload.status:
-        new_status = label_to_code(
-            payload.status, WORK_ORDER_STATUS_LABELS, "status"
+    before = _audit_snapshot(order)
+    action = _apply_workflow(order, payload, context)
+    if action is None:
+        devices, owners, alerts, diagnoses = _load_related(db, context.organization_id, [order])
+        return work_order_to_dict(
+            order, devices.get(order.device_id), owners.get(order.owner_user_id),
+            alerts.get(order.alert_id), diagnoses.get(order.diagnosis_id),
         )
-        if new_status != order.status:
-            allowed = WORK_ORDER_TRANSITIONS.get(order.status, set())
-            if new_status not in allowed:
-                raise api_error(
-                    409,
-                    "INVALID_TRANSITION",
-                    (
-                        "工单状态不能从 "
-                        f"{WORK_ORDER_STATUS_LABELS.get(order.status, order.status)}"
-                        " 流转到 "
-                        f"{WORK_ORDER_STATUS_LABELS.get(new_status, new_status)}"
-                    ),
-                    {
-                        "from": WORK_ORDER_STATUS_LABELS.get(
-                            order.status, order.status
-                        ),
-                        "to": WORK_ORDER_STATUS_LABELS.get(
-                            new_status, new_status
-                        ),
-                    },
-                )
-            order.status = new_status
-            if new_status == "processing":
-                order.closed_at = None
-                if order.started_at is None:
-                    order.started_at = utcnow()
-            elif new_status in {"completed", "cancelled"}:
-                order.closed_at = utcnow()
 
-    if "cancel_reason" in fields and order.status != "cancelled":
-        raise api_error(422, "VALIDATION_ERROR", "取消原因只能在取消工单时填写")
-
+    fields = payload.model_fields_set
     if "owner_id" in fields:
         if payload.owner_id is None:
             order.owner_user_id = None
@@ -462,22 +529,15 @@ def update_work_order(
         db,
         organization_id=context.organization_id,
         actor_user_id=context.user_id,
-        action="work_order.update",
+        action=action,
         entity_type="work_order",
         entity_id=order.id,
         before=before,
-        after={
-            "status": order.status,
-            "priority": order.priority,
-            "ownerId": str(order.owner_user_id) if order.owner_user_id else None,
-            "plannedStartAt": order.planned_start_at.isoformat() if order.planned_start_at else None,
-            "dueAt": order.due_at.isoformat() if order.due_at else None,
-            **({"cancelReason": payload.cancel_reason} if payload.cancel_reason else {}),
-        },
+        after=_audit_snapshot(order),
     )
     device = db.get(Device, order.device_id)
     try:
-        if completing:
+        if action == "work_order.complete":
             if payload.device_state and device is not None:
                 new_device_state = label_to_code(
                     payload.device_state, DEVICE_STATE_LABELS, "deviceState"

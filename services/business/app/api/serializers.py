@@ -121,9 +121,12 @@ def diagnosis_to_dict(
     alert: Alert | None,
     confirmer: User | None,
     work_order: WorkOrder | None,
+    *,
+    version: int,
 ) -> dict:
     return {
         "id": diagnosis.code,
+        "version": version,
         "deviceId": device.code if device else None,
         "alertId": alert.code if alert else None,
         "question": diagnosis.question,
@@ -178,6 +181,12 @@ def work_order_to_dict(
         "description": order.description,
         "plannedStartAt": iso(order.planned_start_at),
         "dueAt": iso(order.due_at),
+        "verificationItems": order.verification_items,
+        "returnReason": order.return_reason,
+        "cancelReason": order.cancel_reason,
+        "closedAt": iso(order.closed_at),
+        "archived": order.archived_at is not None,
+        "archivedAt": iso(order.archived_at),
     }
 
 

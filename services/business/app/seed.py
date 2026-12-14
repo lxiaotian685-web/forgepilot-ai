@@ -3,9 +3,11 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import Engine, inspect, select
 from sqlalchemy.orm import Session
+from sqlalchemy.schema import CreateColumn
 
+from app.db import Base
 from app.models import (
     Alert,
     AuditLog,
@@ -690,16 +692,36 @@ def seed_demo(db: Session) -> dict:
     return _collect_ids(db)
 
 
+def prepare_sqlite_demo(engine: Engine) -> None:
+    """Upgrade unversioned demo databases without replacing local records."""
+    columns = (
+        "planned_start_at", "verification_items", "return_reason",
+        "cancel_reason", "archived_at",
+    )
+    with engine.begin() as connection:
+        inspector = inspect(connection)
+        if inspector.has_table("alembic_version"):
+            if not inspector.has_table("diagnosis_versions"):
+                raise RuntimeError("请先对受 Alembic 管理的数据库运行 alembic upgrade head")
+            return
+        # sqlite3 may otherwise auto-commit each DDL statement separately.
+        if not connection.connection.driver_connection.in_transaction:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+        Base.metadata.create_all(connection)
+        existing = {entry["name"] for entry in inspector.get_columns("work_orders")}
+        for name in columns:
+            if name not in existing:
+                column = CreateColumn(WorkOrder.__table__.c[name])
+                ddl = str(column.compile(dialect=connection.dialect))
+                connection.exec_driver_sql(f"ALTER TABLE work_orders ADD COLUMN {ddl}")
+
+
 def main() -> None:
-    from app.db import Base, get_engine, get_sessionmaker
+    from app.db import get_engine, get_sessionmaker
 
     engine = get_engine()
     if engine.dialect.name == "sqlite":
-        Base.metadata.create_all(engine)
-        with engine.begin() as connection:
-            columns = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(work_orders)")}
-            if "planned_start_at" not in columns:
-                connection.exec_driver_sql("ALTER TABLE work_orders ADD COLUMN planned_start_at DATETIME")
+        prepare_sqlite_demo(engine)
     with get_sessionmaker()() as session:
         ids = seed_demo(session)
     print("已写入虚构演示数据：")

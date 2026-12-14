@@ -4,7 +4,6 @@ import hmac
 import os
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -107,13 +106,19 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
 async def validation_exception_handler(
     request: Request, exc: RequestValidationError
 ):
+    # Pydantic errors may include an entire rejected request, including
+    # credentials or attachments. The caller only needs the field and reason.
+    errors = [
+        {key: error[key] for key in ("loc", "type", "msg") if key in error}
+        for error in exc.errors()
+    ]
     return UTF8JSONResponse(
         status_code=422,
         content={
             "error": {
                 "code": "VALIDATION_ERROR",
                 "message": "请求参数不合法",
-                "details": {"errors": jsonable_encoder(exc.errors())},
+                "details": {"errors": errors},
             }
         },
     )

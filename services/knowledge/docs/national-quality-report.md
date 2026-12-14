@@ -88,7 +88,7 @@ cd services/knowledge
 ## 8. 回归结果
 
 ```text
-pytest: 167 passed
+pytest: 170 passed
 ruff: All checks passed
 评测脚本: 35 条样本，三类系统对比完成，enhanced_guided 失败样例 0 条
 ```

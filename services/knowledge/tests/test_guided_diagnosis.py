@@ -191,6 +191,136 @@ def test_guided_diagnosis_returns_needs_verification_without_evidence():
     )
 
 
+def test_guided_answers_returned_questions_and_resubmits():
+    _ingest()
+    first = client.post(
+        "/api/v1/diagnosis/guided", json=_guided_payload()
+    )
+    assert first.status_code == 200
+    body = first.json()
+    assert body["status"] == "needs_input"
+
+    answers = []
+    for question in body["questions"]:
+        if not question["required"]:
+            continue
+        if question["answer_type"] == "single_choice":
+            value = (
+                "加载"
+                if "加载" in question["options"]
+                else question["options"][0]
+            )
+        else:
+            value = "排气端 温度 °C"
+        answers.append({"question_id": question["id"], "value": value})
+    assert len(answers) == 3
+
+    second = client.post(
+        "/api/v1/diagnosis/guided",
+        json=_guided_payload(answers=answers),
+    )
+
+    assert second.status_code == 200
+    result = second.json()
+    assert result["status"] == "ok"
+    assert result["sources"]
+    assert {
+        answer["question_id"] for answer in result["answered_questions"]
+    } == {answer["question_id"] for answer in answers}
+
+
+def test_guided_accepts_missing_evidence_answer_and_resubmits():
+    _ingest()
+    question = "锅炉汽包水位如何调节？"
+    first = client.post(
+        "/api/v1/diagnosis/guided",
+        json=_guided_payload(question=question, answers=REQUIRED_ANSWERS),
+    )
+    assert first.status_code == 200
+    body = first.json()
+    assert body["status"] == "needs_verification"
+    missing = [
+        item for item in body["questions"]
+        if item["id"] == "missing_evidence"
+    ]
+    assert missing
+    assert missing[0]["answer_type"] == "text"
+    assert missing[0]["required"] is False
+
+    second = client.post(
+        "/api/v1/diagnosis/guided",
+        json=_guided_payload(
+            question=question,
+            answers=REQUIRED_ANSWERS
+            + [
+                {
+                    "question_id": "missing_evidence",
+                    "value": "已补充现场维修资料说明",
+                }
+            ],
+        ),
+    )
+
+    assert second.status_code == 200
+    result = second.json()
+    assert result["status"] == "needs_verification"
+    assert (
+        result["input_snapshot"]["answers"]["missing_evidence"]
+        == "已补充现场维修资料说明"
+    )
+
+
+def test_guided_continues_analysis_after_evidence_added():
+    first = client.post(
+        "/api/v1/diagnosis/guided",
+        json=_guided_payload(answers=REQUIRED_ANSWERS),
+    )
+    assert first.status_code == 200
+    first_body = first.json()
+    assert first_body["status"] == "needs_verification"
+    assert any(
+        item["id"] == "missing_evidence"
+        for item in first_body["questions"]
+    )
+
+    ingest = client.post(
+        "/api/v1/documents/ingest",
+        json={
+            "title": "空压机维修规范",
+            "equipment_model": "compressor-002",
+            "version": "1.0",
+            "content": AIR_CONTENT,
+        },
+    )
+    assert ingest.status_code == 200
+
+    second = client.post(
+        "/api/v1/diagnosis/guided",
+        json=_guided_payload(
+            answers=REQUIRED_ANSWERS
+            + [
+                {
+                    "question_id": "missing_evidence",
+                    "value": "已上传空压机维修规范",
+                }
+            ],
+            parent_analysis_id=first_body["analysis_id"],
+            revision=2,
+        ),
+    )
+
+    assert second.status_code == 200
+    result = second.json()
+    assert result["status"] == "ok"
+    assert result["parent_analysis_id"] == first_body["analysis_id"]
+    assert result["revision"] == 2
+    assert result["sources"]
+    assert any(
+        source["title"] == "空压机维修规范"
+        for source in result["sources"]
+    )
+
+
 def test_guided_diagnosis_propagates_device_error():
     response = client.post(
         "/api/v1/diagnosis/guided",

@@ -49,6 +49,10 @@
 若请求已直接提供 `operating_mode` / `measurement_point`，对应问题不再重复询问。
 未确认的补充回答只作为人工上下文写入 `input_snapshot` 与模型提示，不会自动变成 `fact` 证据。
 
+`missing_evidence` 仅在 `needs_verification` 时返回，并与其他问题使用同一套回答校验：
+用户可以在 `answers` 中提交 `{"question_id": "missing_evidence", "value": "..."}` 文本说明（作为人工上下文，不会自动成为事实证据），再次提交不会返回 422。
+真正的证据补充仍通过 `/api/v1/documents/ingest` 或 `/api/v1/documents/upload` 上传匹配资料；上传后携带原必答答案重新提交同一请求即可继续分析。
+
 ### 1.3 状态
 
 - `needs_input`：必答问题尚未回答，返回问题清单；不调用模型生成结论。

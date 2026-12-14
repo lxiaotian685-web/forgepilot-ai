@@ -62,6 +62,12 @@ MISSING_EVIDENCE_QUESTION = FollowUpQuestion(
 )
 
 
+ANSWERABLE_QUESTIONS: dict[str, FollowUpQuestion] = {
+    **QUESTION_DEFINITIONS,
+    MISSING_EVIDENCE_QUESTION.id: MISSING_EVIDENCE_QUESTION,
+}
+
+
 class GuidedInputError(Exception):
     """引导诊断的补充回答不符合问题定义。"""
 
@@ -226,7 +232,7 @@ class GuidedDiagnosisService:
                 raise GuidedInputError(
                     f"问题 {answer.question_id} 的回答重复"
                 )
-            definition = QUESTION_DEFINITIONS.get(answer.question_id)
+            definition = ANSWERABLE_QUESTIONS.get(answer.question_id)
             if definition is None:
                 raise GuidedInputError(
                     f"未知的问题 ID：{answer.question_id}"
@@ -300,7 +306,7 @@ class GuidedDiagnosisService:
         measurement_point: str | None,
     ):
         parts = [request.question]
-        for key in ("symptom_detail", "recent_maintenance"):
+        for key in ("symptom_detail", "recent_maintenance", "missing_evidence"):
             value = self._as_text(answered.get(key))
             if value:
                 parts.append(value)
@@ -326,15 +332,15 @@ class GuidedDiagnosisService:
     ) -> str:
         lines = [request.question]
         details: list[str] = []
-        for key in ("symptom_detail", "recent_maintenance"):
+        labels = {
+            "symptom_detail": "现场补充描述",
+            "recent_maintenance": "近期维护记录",
+            "missing_evidence": "补充证据说明",
+        }
+        for key in ("symptom_detail", "recent_maintenance", "missing_evidence"):
             value = answered.get(key)
             if isinstance(value, str) and value.strip():
-                label = (
-                    "现场补充描述"
-                    if key == "symptom_detail"
-                    else "近期维护记录"
-                )
-                details.append(f"{label}：{value.strip()}")
+                details.append(f"{labels[key]}：{value.strip()}")
         measurements = GuidedDiagnosisService._format_measurements(
             request.new_measurements
         )

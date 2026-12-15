@@ -73,6 +73,7 @@ export async function saveDiagnosis(
       ? `c-rag-api:${result.model_name}`
       : "c-rag-api",
     evidence: diagnosisEvidenceSnapshot(result, diagnosisContext),
+    ...(result.analysis_id ? { inputs: result.input_snapshot, analysis: result, evidenceIds: result.sources.map(s => s.id) } : {}),
     alertId,
   };
   return requestBusiness("/api/v1/diagnoses", {
@@ -82,7 +83,7 @@ export async function saveDiagnosis(
 }
 
 export async function dispatchDiagnosisVerification(
-  { diagnosisId, title, description, priority, session },
+  { diagnosisId, title, description, priority, session, expectedVersion, verificationItems },
   config = import.meta.env || {},
   fetcher = globalThis.fetch,
 ) {
@@ -91,6 +92,8 @@ export async function dispatchDiagnosisVerification(
   if (title?.trim()) payload.title = title.trim();
   if (description?.trim()) payload.description = description.trim();
   if (priority) payload.priority = priority;
+  if (expectedVersion) payload.expectedVersion = expectedVersion;
+  if (verificationItems) payload.verificationItems = verificationItems;
   const result = await requestBusiness(`/api/v1/diagnoses/${encodeURIComponent(diagnosisId)}/dispatch`, {
     method: "POST",
     body: JSON.stringify(payload),

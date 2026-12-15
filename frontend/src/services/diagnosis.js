@@ -2,6 +2,8 @@ import { deviceProfiles, evidence } from "../data.js";
 
 // Current C contract: POST /api/v1/chat. No implicit mock fallback for failures.
 export const diagnosisStatuses = {
+  needs_input: "请补充现场信息",
+  needs_verification: "证据不足，待补充资料",
   ok: "检索完成，需人工复核",
   device_not_found: "未找到设备档案",
   no_knowledge: "暂无适用文档",

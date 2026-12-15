@@ -10,6 +10,10 @@ import BelowSelect from "./BelowSelect.jsx";
 import { printDiagnosisReport } from "./services/diagnosisReport.js";
 import { getKnowledgeDocument } from "./services/knowledgeApi.js";
 import ImageReportInput from "./ImageReportInput.jsx";
+import DiagnosisHistory from "./DiagnosisHistory.jsx";
+import { guidedDiagnosis, appendVersion } from "./services/nationalApi.js";
+import { normalizeDiagnosis } from "./services/diagnosis.js";
+import { diagnosisEvidenceSnapshot } from "./services/workflow.js";
 import "./diagnosis.css";
 
 const types = { fact: "文档陈述", inference: "模型推断", pending: "待验证" };
@@ -26,6 +30,9 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
   const [rounds, setRounds] = useState([]);
   const [followup, setFollowup] = useState("");
   const [resultContext, setResultContext] = useState({});
+  const [answers, setAnswers] = useState({});
+  const [historyRefresh, setHistoryRefresh] = useState(0);
+  const activeDraft = useRef(null);
   const [diagnosisContext, setDiagnosisContext] = useState({ sampledAt: "", measurementPoint: "", operatingMode: "" });
   const [riskLevel, setRiskLevel] = useState("");
   const [assignedOwner, setAssignedOwner] = useState(demoOwners[0] || "");
@@ -77,7 +84,17 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
         setWorkflowMessage(`演示 AI 初步分析 ${saved.id} 已保留在本次会话，未写入服务器。`);
         return;
       }
-      const saved = await saveDiagnosis({ deviceId, question, result, riskLevel, diagnosisContext: resultContext, session });
+      let saved;
+      if (activeDraft.current?.id) {
+        const version = await appendVersion(session, activeDraft.current.id, {
+          parentVersion: activeDraft.current.version, question, conclusion: result.answer, riskLevel,
+          evidence: diagnosisEvidenceSnapshot(result, resultContext), inputs: result.input_snapshot || resultContext,
+          evidenceIds: result.sources.map(s => s.id), analysis: result, modelSource: result.model_name || "c-rag-api", confidence: null,
+        });
+        saved = { id: activeDraft.current.id, version: version.version };
+      } else saved = await saveDiagnosis({ deviceId, question, result, riskLevel, diagnosisContext: resultContext, session });
+      activeDraft.current = { id: saved.id, version: saved.version || 1 };
+      setHistoryRefresh(value => value + 1);
       setSavedDiagnosis(saved);
       setWorkflowMessage(`AI 初步分析 ${saved.id} 已保存，可派发现场核验工单。`);
     } catch (failure) {
@@ -104,10 +121,13 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
         title: `${deviceId} 现场诊断核验`,
         description: [`AI 初步分析：${result.summary || result.answer}`, "现场核验任务：", ...verificationItems.map((item, index) => `${index + 1}. ${item}`)].join("\n"),
         priority: riskLevel === "high" ? "P1 紧急" : riskLevel === "medium" ? "P2 高" : "P3 中",
+        expectedVersion: savedDiagnosis.version || 1,
+        verificationItems: [...new Set(verificationItems)].slice(0, 50).map(name => ({ name: name.slice(0, 255) })),
         session,
       });
       setSavedDiagnosis(dispatched.diagnosis);
       setConfirmedOrder(dispatched.workOrder);
+      activeDraft.current = null;
       setWorkflowMessage(`现场核验工单 ${dispatched.workOrder.id} 已派发；工单验收前诊断仍未确认。`);
       try { await onChanged?.(); } catch { setWorkflowMessage(`现场核验工单 ${dispatched.workOrder.id} 已派发，但总览刷新失败，请刷新工单列表。`); }
       let events = [];
@@ -125,14 +145,21 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
     }
   }
 
-  async function runDiagnosis(nextQuestion, context = diagnosisContext) {
+  async function runDiagnosis(nextQuestion, context = diagnosisContext, nextAnswers = answers) {
     if (busy) return;
     const controller = new AbortController();
     request.current = controller;
     clearResult();
     setBusy(true);
     try {
-      const response = await requestDiagnosis({ deviceId, question: nextQuestion, context, signal: controller.signal, session });
+      const response = session?.isPreview
+        ? await requestDiagnosis({ deviceId, question: nextQuestion, context, signal: controller.signal, session })
+        : { ...normalizeDiagnosis(await guidedDiagnosis(session, {
+          device_id: deviceId, question: nextQuestion, sampled_at: context.sampledAt || null,
+          measurement_point: context.measurementPoint || null, operating_mode: context.operatingMode || null,
+          answers: Object.entries(nextAnswers).filter(([, value]) => value !== "").map(([question_id, value]) => ({ question_id, value })),
+          parent_analysis_id: rounds.at(-1)?.result.analysis_id || null, revision: Math.min(rounds.length + 1, 1000),
+        }, controller.signal), deviceId), transport: "api" };
       if (!controller.signal.aborted) {
         setResult(response);
         setResultContext({ ...context });
@@ -227,10 +254,10 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
     <div className="grounded-layout">
       <aside className="panel grounded-input">
         <h2>现场信息</h2>
-        <ImageReportInput disabled={busy} onConfirm={text => { setQuestion(current => `${current}\n${text}`.slice(0, 2000)); clearResult(); }} />
+        <ImageReportInput session={session} disabled={busy} onConfirm={text => { activeDraft.current = null; setAnswers({}); setQuestion(current => `${current}\n${text}`.slice(0, 2000)); clearResult(); }} />
         <form onSubmit={diagnose}>
           <label htmlFor="diagnosis-device">目标设备</label>
-          <select id="diagnosis-device" value={deviceId} disabled={busy} onChange={(event) => { setDeviceId(event.target.value); setRounds([]); setFollowup(""); clearResult(); }}>
+          <select id="diagnosis-device" value={deviceId} disabled={busy} onChange={(event) => { activeDraft.current = null; setAnswers({}); setDeviceId(event.target.value); setRounds([]); setFollowup(""); clearResult(); }}>
             {session?.isPreview && !devices.some((item) => item.id === "AC-07") && <option value="AC-07">AC-07 · 演示设备</option>}
             {devices.map((item) => <option key={item.id} value={item.id}>{item.id} · {item.name}</option>)}
           </select>
@@ -240,7 +267,7 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
             <div><span>设备状态</span><strong>{selectedDevice.state} · 健康值 {selectedDevice.health ?? "待接入"}</strong></div>
           </section>}
           <label htmlFor="diagnosis-question">现场现象与问题</label>
-          <textarea id="diagnosis-question" rows={7} maxLength={2000} required disabled={busy} value={question} onChange={(event) => { setQuestion(event.target.value); clearResult(); }} />
+          <textarea id="diagnosis-question" rows={7} maxLength={2000} required disabled={busy} value={question} onChange={(event) => { activeDraft.current = null; setAnswers({}); setQuestion(event.target.value); clearResult(); }} />
           <small>请写明时间、测点和单位。不要输入企业敏感信息。</small>
           <fieldset className="context-checks">
             <legend><span>诊断准备度</span><strong>{preparedCount}/3 已补充</strong></legend>
@@ -259,10 +286,12 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
       <section className="panel grounded-result" aria-busy={busy}>
         <div className="panel-title"><div><Pulse24Regular /><h2>判断与依据</h2></div><span>{result ? diagnosisStatuses[result.status] : "等待诊断"}</span></div>
         {error && <p className="diagnostic-error" role="alert">{error}</p>}
+        {!session?.isPreview && <DiagnosisHistory key={deviceId} session={session} deviceId={deviceId} refreshKey={historyRefresh} />}
         {agentTrace && <section className="agent-trace" aria-label="Agent 工具调用记录"><h3>受控工具调用</h3>{agentTrace.tools.map((step) => <p key={step.name}><strong>{({ device_lookup: "设备查询", work_order_history: "历史工单", evidence_diagnosis: "证据诊断" })[step.name] || step.name}</strong><span>{step.status === "ok" ? "完成" : step.status === "skipped" ? "已跳过" : "不可用"} · {step.summary}</span></p>)}<small>同设备历史工单 {agentTrace.history.length} 条；{agentTrace.history.map((order) => `${order.id} ${order.status}`).join("、") || "暂无可展示记录"}。{agentTrace.is_demo ? "本次为演示流程。" : "结果需人工确认。"}审计：{agentTrace.audit_status === "recorded" ? `已写入服务端（${agentTrace.audit_id}）` : "未写入服务端，请检查审计服务"}。</small></section>}
         {busy && <p role="status" className="grounded-empty">正在请求服务端。尚未确认检索或模型步骤完成。</p>}
         {!result && !busy && <div className="grounded-empty"><h3>从一个明确的现场问题开始</h3><p>结果会区分文档陈述、模型推断与待验证项。没有证据时会明确显示，不预填诊断结论。</p></div>}
         {result && <>
+          {result.questions?.length > 0 && <section className="followup-form"><h3>补充诊断信息</h3>{result.questions.map(q => <label key={q.id}>{q.prompt}{q.required ? "（必填）" : "（可选）"}<small>{q.reason}</small>{q.answer_type === "single_choice" ? <select value={answers[q.id] ?? ""} onChange={e => setAnswers(current => ({ ...current, [q.id]: e.target.value }))}><option value="">请选择</option>{q.options.map(option => <option key={option}>{option}</option>)}</select> : q.answer_type === "boolean" ? <select value={answers[q.id] === undefined ? "" : String(answers[q.id])} onChange={e => setAnswers(current => ({ ...current, [q.id]: e.target.value === "" ? "" : e.target.value === "true" }))}><option value="">请选择</option><option value="true">是</option><option value="false">否</option></select> : <input type={q.answer_type === "number" ? "number" : "text"} maxLength={500} value={answers[q.id] ?? ""} onChange={e => setAnswers(current => ({ ...current, [q.id]: q.answer_type === "number" && e.target.value !== "" ? Number(e.target.value) : e.target.value }))} />}</label>)}<Button disabled={busy || result.questions.some(q => q.required && (answers[q.id] === undefined || answers[q.id] === ""))} onClick={() => runDiagnosis(question)}>提交回答并继续分析</Button></section>}
           <section className="round-review"><h3>本次会话分析记录</h3><p>保留最近十轮，刷新后清除；已保存的服务器记录以诊断与工单为准。</p>
             {rounds.filter(r => r.deviceId === deviceId).map((round, index) => <details key={index}><summary>第 {index + 1} 轮 · {round.at} · {diagnosisStatuses[round.result.status]}</summary><p>{round.question}</p><p>{round.result.answer}</p></details>)}
             {rounds.length > 1 && <details><summary>查看上一轮与本轮分析</summary><h4>上一轮</h4><p>{rounds.at(-2).result.answer}</p><h4>本轮</h4><p>{result.answer}</p><small>文本变化不代表诊断已获人工确认。</small></details>}
@@ -299,7 +328,7 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
             : <p>服务端未提供待验证项，不能据此认为已经验证充分。请补充现场记录并由维护人员复核。</p>}
             <small>这些是将随工单下发的现场任务，不是已完成项。工单验收完成后，诊断才进入人工已确认状态。</small>
           </section>
-          <section className="followup-form"><h3>补充现场信息后重新分析</h3><p>请对照上方待核验项，填写实际观察或测量结果，注明时间、测点和单位。</p><textarea aria-label="补充核验记录" rows={4} maxLength={1000} value={followup} disabled={busy} onChange={event => setFollowup(event.target.value)} /><Button disabled={busy || !followup.trim()} onClick={() => { const next = `${question.slice(0, 900)}\n\n人工补充核验记录：\n${followup}`; setQuestion(next); setFollowup(""); runDiagnosis(next); }}>带入补充记录并重新分析</Button><small>将通过现有诊断接口生成新结果，不自动改写旧工单。</small></section>
+          <section className="followup-form"><h3>补充现场信息后重新分析</h3><p>请对照上方待核验项，填写实际观察或测量结果，注明时间、测点和单位。</p><textarea aria-label="补充核验记录" rows={4} maxLength={1000} value={followup} disabled={busy} onChange={event => setFollowup(event.target.value)} /><Button disabled={busy || !followup.trim()} onClick={() => { const nextAnswers = { ...answers, symptom_detail: `${answers.symptom_detail || ""}\n${followup}`.trim().slice(-1500) }; setAnswers(nextAnswers); setFollowup(""); runDiagnosis(question, diagnosisContext, nextAnswers); }}>带入补充记录并重新分析</Button><small>将补充记录作为人工上下文重新分析，不自动改写旧工单。</small></section>
           <section className="grounded-confirm" aria-label="诊断确认与建单">
             <label>人工风险分级</label>
             <fieldset disabled={workflowBusy || Boolean(savedDiagnosis)} style={{ display: "flex", gap: 24, padding: 16, border: "1px solid #d6e1e9", borderRadius: 6 }}><legend>人工风险等级</legend>{[["low", "低风险"], ["medium", "中风险"], ["high", "高风险"]].map(([value, label]) => <label key={value} style={{ display: "inline-flex", alignItems: "center", gap: 8, cursor: "pointer" }}><input type="radio" name="diagnosis-risk" value={value} checked={riskLevel === value} onChange={() => setRiskLevel(value)} />{label}</label>)}</fieldset>

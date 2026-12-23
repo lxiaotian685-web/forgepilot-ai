@@ -77,6 +77,7 @@ class GuidedInputSnapshot(BaseModel):
 
 
 class GuidedDiagnosisRequest(BaseModel):
+    preliminary: bool = False
     device_id: str = Field(min_length=1, max_length=MAX_DEVICE_ID_LENGTH)
     question: str = Field(min_length=1, max_length=MAX_QUESTION_LENGTH)
     equipment_model: str | None = Field(default=None, max_length=100)

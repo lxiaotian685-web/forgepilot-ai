@@ -369,3 +369,9 @@ body {
 .compliance-line a, .compliance-link { color: #6b7c8f; text-decoration: none; }
 .compliance-line a:hover, .compliance-link:hover { color: #1f5f9e; text-decoration: underline; }
 .app-footer .compliance-link { margin-left: auto; padding-left: 16px; }
+.below-select-trigger { display: inline-flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 36px; padding: 7px 12px; border: 1px solid #b9c8d8; border-radius: 4px; background: #fff; color: #123750; font: inherit; cursor: pointer; }
+.below-select-trigger:focus-visible { outline: 2px solid #1268ad; outline-offset: 2px; }
+.below-select-trigger:disabled { opacity: .55; cursor: not-allowed; }
+.below-select-menu { position: fixed; z-index: 10000; overflow-y: auto; padding: 4px; box-sizing: border-box; border: 1px solid #b9c8d8; border-radius: 4px; background: #fff; box-shadow: 0 6px 22px #12375026; }
+.below-select-menu > button { display: block; width: 100%; padding: 9px 12px; border: 0; border-radius: 3px; text-align: left; color: #123750; background: #fff; font: inherit; cursor: pointer; }
+.below-select-menu > button:hover, .below-select-menu > button:focus-visible, .below-select-menu > button[aria-selected="true"] { background: #eaf3fc; }

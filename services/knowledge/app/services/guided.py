@@ -131,7 +131,7 @@ class GuidedDiagnosisService:
             measurement_point=measurement_point,
         )
 
-        if missing_required:
+        if missing_required and not request.preliminary:
             return self._needs_input(
                 request,
                 analysis_id=analysis_id,

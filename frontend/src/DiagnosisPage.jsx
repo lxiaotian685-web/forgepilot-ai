@@ -155,6 +155,7 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
       const response = session?.isPreview
         ? await requestDiagnosis({ deviceId, question: nextQuestion, context, signal: controller.signal, session })
         : { ...normalizeDiagnosis(await guidedDiagnosis(session, {
+          preliminary: true,
           device_id: deviceId, question: nextQuestion, sampled_at: context.sampledAt || null,
           measurement_point: context.measurementPoint || null, operating_mode: context.operatingMode || null,
           answers: Object.entries(nextAnswers).filter(([, value]) => value !== "").map(([question_id, value]) => ({ question_id, value })),
@@ -270,13 +271,21 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
           <textarea id="diagnosis-question" rows={7} maxLength={2000} required disabled={busy} value={question} onChange={(event) => { activeDraft.current = null; setAnswers({}); setQuestion(event.target.value); clearResult(); }} />
           <small>请写明时间、测点和单位。不要输入企业敏感信息。</small>
           <fieldset className="context-checks">
-            <legend><span>诊断准备度</span><strong>{preparedCount}/3 已补充</strong></legend>
+            <legend><span>补充现场信息（选填）</span></legend>
             <label><span>采样时间</span><input type="datetime-local" value={diagnosisContext.sampledAt} onChange={(event) => setDiagnosisContext((current) => ({ ...current, sampledAt: event.target.value }))} /></label>
             <label><span>测点与单位</span><input type="text" maxLength={200} placeholder="如：驱动端轴承，振动 mm/s" value={diagnosisContext.measurementPoint} onChange={(event) => setDiagnosisContext((current) => ({ ...current, measurementPoint: event.target.value }))} /></label>
             <label><span>当前工况</span><select value={diagnosisContext.operatingMode} onChange={(event) => setDiagnosisContext((current) => ({ ...current, operatingMode: event.target.value }))}><option value="">请选择</option><option value="稳定负载">稳定负载</option><option value="启动升速">启动升速</option><option value="卸载运行">卸载运行</option><option value="停机状态">停机状态</option><option value="工况未知">工况未知</option></select></label>
             <small>这些字段会随诊断请求发送给 AI，并写入 AI 初步分析快照；缺项时仍可分析，但结论可靠性会受限。</small>
           </fieldset>
           <Button appearance="primary" type="submit" icon={<Play24Regular />} disabled={busy || !question.trim()}>{busy ? "正在请求诊断" : "开始诊断"}</Button>
+          <Button type="button" disabled={busy || !devices.some(item => item.id === "AC-07")} onClick={() => {
+            activeDraft.current = null;
+            setDeviceId("AC-07");
+            setQuestion("AC-07 排气温度过高，应该先检查什么？");
+            setDiagnosisContext({ sampledAt: "", measurementPoint: "排气端温度，°C", operatingMode: "稳定负载" });
+            setAnswers({ operating_mode: "加载", measurement_point: "排气端温度，°C", symptom_detail: "虚构演示案例：加载时排气温度 88.5 °C，持续偏高，需要核对冷却与润滑情况。" });
+            setRounds([]); setFollowup(""); clearResult();
+          }}>填入虚构演示案例</Button>
           <Button type="button" disabled={busy || !deviceId || !question.trim()} onClick={runAgent}>Agent 辅助分析</Button>
           <small>开始诊断：分析现场描述与知识证据。Agent 辅助分析：同时尝试读取测点、查询历史工单并记录工具步骤。</small>
           {busy && <Button type="button" onClick={() => { request.current?.abort(); setBusy(false); setError("已取消本次诊断，未生成结论。"); }}>取消请求</Button>}
@@ -291,7 +300,7 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
         {busy && <p role="status" className="grounded-empty">正在请求服务端。尚未确认检索或模型步骤完成。</p>}
         {!result && !busy && <div className="grounded-empty"><h3>从一个明确的现场问题开始</h3><p>结果会区分文档陈述、模型推断与待验证项。没有证据时会明确显示，不预填诊断结论。</p></div>}
         {result && <>
-          {result.questions?.length > 0 && <section className="followup-form"><h3>补充诊断信息</h3>{result.questions.map(q => <label key={q.id}>{q.prompt}{q.required ? "（必填）" : "（可选）"}<small>{q.reason}</small>{q.answer_type === "single_choice" ? <select value={answers[q.id] ?? ""} onChange={e => setAnswers(current => ({ ...current, [q.id]: e.target.value }))}><option value="">请选择</option>{q.options.map(option => <option key={option}>{option}</option>)}</select> : q.answer_type === "boolean" ? <select value={answers[q.id] === undefined ? "" : String(answers[q.id])} onChange={e => setAnswers(current => ({ ...current, [q.id]: e.target.value === "" ? "" : e.target.value === "true" }))}><option value="">请选择</option><option value="true">是</option><option value="false">否</option></select> : <input type={q.answer_type === "number" ? "number" : "text"} maxLength={500} value={answers[q.id] ?? ""} onChange={e => setAnswers(current => ({ ...current, [q.id]: q.answer_type === "number" && e.target.value !== "" ? Number(e.target.value) : e.target.value }))} />}</label>)}<Button disabled={busy || result.questions.some(q => q.required && (answers[q.id] === undefined || answers[q.id] === ""))} onClick={() => runDiagnosis(question)}>提交回答并继续分析</Button></section>}
+          {result.questions?.length > 0 && <details className="followup-form" open={result.status === "needs_input"}><summary>补充信息后细化分析</summary>{result.questions.map(q => <label key={q.id}>{q.prompt}{q.required ? "（必填）" : "（可选）"}<small>{q.reason}</small>{q.answer_type === "single_choice" ? <select value={answers[q.id] ?? ""} onChange={e => setAnswers(current => ({ ...current, [q.id]: e.target.value }))}><option value="">请选择</option>{q.options.map(option => <option key={option}>{option}</option>)}</select> : q.answer_type === "boolean" ? <select value={answers[q.id] === undefined ? "" : String(answers[q.id])} onChange={e => setAnswers(current => ({ ...current, [q.id]: e.target.value === "" ? "" : e.target.value === "true" }))}><option value="">请选择</option><option value="true">是</option><option value="false">否</option></select> : <input type={q.answer_type === "number" ? "number" : "text"} maxLength={500} value={answers[q.id] ?? ""} onChange={e => setAnswers(current => ({ ...current, [q.id]: q.answer_type === "number" && e.target.value !== "" ? Number(e.target.value) : e.target.value }))} />}</label>)}<Button disabled={busy || result.questions.some(q => q.required && (answers[q.id] === undefined || answers[q.id] === ""))} onClick={() => runDiagnosis(question)}>提交回答并继续分析</Button></details>}
           <section className="round-review"><h3>本次会话分析记录</h3><p>保留最近十轮，刷新后清除；已保存的服务器记录以诊断与工单为准。</p>
             {rounds.filter(r => r.deviceId === deviceId).map((round, index) => <details key={index}><summary>第 {index + 1} 轮 · {round.at} · {diagnosisStatuses[round.result.status]}</summary><p>{round.question}</p><p>{round.result.answer}</p></details>)}
             {rounds.length > 1 && <details><summary>查看上一轮与本轮分析</summary><h4>上一轮</h4><p>{rounds.at(-2).result.answer}</p><h4>本轮</h4><p>{result.answer}</p><small>文本变化不代表诊断已获人工确认。</small></details>}

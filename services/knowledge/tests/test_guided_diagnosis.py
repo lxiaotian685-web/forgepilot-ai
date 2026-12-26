@@ -95,6 +95,17 @@ def test_guided_diagnosis_returns_stable_question_ids():
     assert first["analysis_id"] != second["analysis_id"]
 
 
+def test_preliminary_analysis_does_not_block_on_optional_context():
+    _ingest()
+    response = client.post(
+        "/api/v1/diagnosis/guided", json=_guided_payload(preliminary=True)
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] != "needs_input"
+    assert body["questions"]
+
+
 def test_guided_diagnosis_produces_analysis_and_version_link():
     _ingest()
     response = client.post(

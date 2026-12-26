@@ -366,4 +366,3 @@ export default function DiagnosisPage({ devices, session, initialDeviceId = "AC-
     </div>
   </>;
 }
-
